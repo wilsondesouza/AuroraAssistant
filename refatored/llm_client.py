@@ -10,6 +10,8 @@ try:
 except ImportError:
     requests = None
 
+from refatored.command_result import SpokenError
+from refatored.mobile_turns import IncompleteReply, current_turn
 from refatored.config import (
     OPENROUTER_KEY,
     LLM_USE_JSON_MODE,
@@ -77,6 +79,31 @@ PROVIDER_PRESETS = {
         "extra_headers": {}
     }
 }
+
+
+def _mobile_sse_lines(response):
+    """read1 não espera encher um bloco. Aceita tanto chunked quanto HTTP/1.0."""
+    raw = getattr(response, "raw", None)
+    if not callable(getattr(raw, "read1", None)):
+        # urllib3 anterior a read1: preservar TTFT mesmo com transfer por EOF.
+        yield from response.iter_lines(chunk_size=1, decode_unicode=True)
+        return
+    pending = bytearray()
+    while True:
+        chunk = raw.read1(16 * 1024, decode_content=True)
+        if not chunk:
+            if pending:
+                yield pending.decode("utf-8")
+            return
+        pending.extend(chunk)
+        while True:
+            end = pending.find(b"\n")
+            if end < 0:
+                break
+            yield pending[:end].decode("utf-8")
+            del pending[: end + 1]
+        if len(pending) > 256 * 1024:
+            raise IncompleteReply("Evento do provedor grande demais.")
 
 
 class LLMClient:
@@ -339,14 +366,22 @@ class LLMClient:
         )
         working_messages: List[Dict[str, Any]] = [dict(m) for m in messages]
         used_any_tool = False
+        web_evidence_ready = False
 
         # Passo extra final (+1) apenas para sintetizar a resposta falada após executar tools
         for step in range(steps_limit + 1):
-            allow_tools_now = bool(tools and step < steps_limit)
+            allow_tools_now = bool(tools and step < steps_limit and not web_evidence_ready)
             payload: Dict[str, Any] = {
                 "model": adapted_model,
                 "messages": working_messages,
             }
+            if not allow_tools_now and current_turn.get() is not None:
+                # Sem ferramentas nesta etapa: já podemos publicar a síntese, não os argumentos.
+                return "".join(
+                    self.chamar_stream_frases(
+                        modelo, working_messages, timeout=timeout, provider_override=active_provider
+                    )
+                ).strip(), used_any_tool
             if allow_tools_now:
                 payload["tools"] = tools
                 payload["tool_choice"] = "auto"
@@ -363,7 +398,7 @@ class LLMClient:
                         tool_executor,
                         max_steps=steps_limit,
                         timeout=timeout,
-                        provider_override=self.fallback_provider,
+                        provider_override=self.fallback_provider, fallback_on_unsupported=fallback_on_unsupported,
                     )
                 return None, used_any_tool
 
@@ -395,7 +430,7 @@ class LLMClient:
                     tool_executor,
                     max_steps=steps_limit,
                     timeout=timeout,
-                    provider_override=self.fallback_provider,
+                    provider_override=self.fallback_provider, fallback_on_unsupported=fallback_on_unsupported,
                 )
 
             if resp.status_code != 200:
@@ -431,6 +466,13 @@ class LLMClient:
                     fn_name = fn_obj.get("name") or ""
                     fn_args = fn_obj.get("arguments") or "{}"
                     resultado_tool = tool_executor(fn_name, fn_args)
+                    if isinstance(resultado_tool, SpokenError) and current_turn.get() is not None:
+                        # O telefone precisa do resultado real, não de uma confirmação inventada.
+                        return resultado_tool, used_any_tool
+                    if current_turn.get() is not None and fn_name == 'pesquisar_na_web' and not fallback_on_unsupported:
+                        # Turno web restrito: evidência obtida. Na próxima etapa
+                        # transmitir só a resposta, sem oferecer novas ferramentas.
+                        web_evidence_ready = True
                     working_messages.append(
                         {
                             "role": "tool",
@@ -531,8 +573,20 @@ class LLMClient:
             return
 
         resp.encoding = "utf-8"
+        mobile = current_turn.get()
+        complete = False
+        deadline = time.monotonic() + 150
         try:
-            for raw_line in resp.iter_lines(decode_unicode=True):
+            # Um provedor que entrega JSON completo não ganha uma animação fictícia.
+            if mobile and "application/json" in str(resp.headers.get("Content-Type", "")).lower():
+                value = resp.json()["choices"][0]["message"]["content"]
+                if isinstance(value, str) and value.strip():
+                    yield value
+                return
+            lines = _mobile_sse_lines(resp) if mobile else resp.iter_lines(decode_unicode=True)
+            for raw_line in lines:
+                if mobile and time.monotonic() >= deadline:
+                    raise IncompleteReply('Tempo máximo do fluxo excedido.')
                 if not raw_line:
                     continue
                 line = raw_line.strip()
@@ -540,47 +594,65 @@ class LLMClient:
                     continue
                 data_str = line[5:].strip()
                 if data_str == "[DONE]":
+                    complete = True
                     break
-
                 try:
                     chunk_json = json.loads(data_str)
+                    if mobile and chunk_json.get("error"):
+                        raise IncompleteReply("Erro de geração do provedor.")
                     choices = chunk_json.get("choices", [])
                     if not choices:
                         continue
-                    delta = choices[0].get("delta") or {}
-                    piece = delta.get("content")
-                    if not piece:
+                    choice = choices[0]
+                    reason = choice.get("finish_reason")
+                    if mobile and reason not in (None, "stop"):
+                        raise IncompleteReply("A geração não foi concluída.")
+                    if reason == "stop":
+                        complete = True
+                    piece = (choice.get("delta") or {}).get("content")
+                    if not isinstance(piece, str) or not piece:
                         continue
-                    buffer += piece
-
-                    while True:
-                        split_res = self._extract_ready_sentence(buffer, chunk_min)
-                        if not split_res:
-                            break
-                        frase_pronta, buffer = split_res
-                        emitted_any = True
-                        yield frase_pronta
-                except Exception:
+                except (ValueError, KeyError, TypeError, AttributeError):
+                    if mobile:
+                        raise IncompleteReply("Evento inválido do provedor.")
                     continue
-
-            resto = buffer.strip()
-            if resto:
+                if mobile:
+                    mobile.delta(piece)
+                    yield piece  # preservar inclusive espaços, quebras e Markdown
+                    continue
+                buffer += piece
+                while True:
+                    split_res = self._extract_ready_sentence(buffer, chunk_min)
+                    if not split_res:
+                        break
+                    frase_pronta, buffer = split_res
+                    emitted_any = True
+                    yield frase_pronta
+            if mobile and not complete:
+                raise IncompleteReply("Fim inesperado do provedor.")
+            if buffer.strip():
                 emitted_any = True
-                yield resto
+                yield buffer.strip()
+        except IncompleteReply:
+            raise
         except Exception as e:
-            logger.warning(f"Interrupção durante leitura SSE: {e}")
-            resto = buffer.strip()
-            if resto:
-                emitted_any = True
-                yield resto
+            if mobile and mobile.size:
+                raise IncompleteReply("Conexão com o modelo interrompida.") from e
+            logger.warning("Interrupção durante leitura SSE (%s)", type(e).__name__)
+            if buffer.strip():
+                yield buffer.strip()
             elif not emitted_any:
-                fallback_txt = self.chamar(
-                    modelo, "", "", retries=1, timeout=timeout,
+                text = self.chamar(
+                    modelo,
+                    "",
+                    "",
+                    retries=1,
+                    timeout=timeout,
                     provider_override=active_provider,
                     messages_override=messages,
                 )
-                if fallback_txt:
-                    yield fallback_txt
+                if text:
+                    yield text
         finally:
             resp.close()
 

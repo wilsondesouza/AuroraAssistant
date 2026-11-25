@@ -35,6 +35,8 @@ from refatored.music import music_player, parse_music_local
 from refatored.local_intents import get_time_response, get_weather_response
 from refatored.speech_output import falar, falar_em_stream, play_confirmation, play_error
 from refatored.llm_client import llm_client
+from refatored.mobile_turns import current_turn
+from refatored.command_result import SpokenError
 from refatored.conversation_memory import (
     conversation_memory,
     is_dismissal_phrase,
@@ -268,7 +270,7 @@ class IntentRouter:
         if sucessos == len(comandos):
             return True, f"Todos os {sucessos} comandos foram executados com sucesso."
         if sucessos > 0:
-            return True, f"Executei {sucessos} de {len(comandos)} comandos."
+            return False, f"Executei {sucessos} de {len(comandos)} comandos. {ultimo_erro}"
         return False, ultimo_erro
 
     def processar_mensagem(
@@ -333,7 +335,7 @@ class IntentRouter:
             conversation_memory.add_turn(mensagem, resp_clima)
             return {
                 "intent": "weather",
-                "success": True,
+                "success": not isinstance(resp_clima, SpokenError),
                 "message": resp_clima,
                 "expect_followup": False,
             }
@@ -389,7 +391,7 @@ class IntentRouter:
             conversation_memory.add_turn(mensagem, resp_estado_ha)
             return {
                 "intent": "home_assistant_state",
-                "success": True,
+                "success": not isinstance(resp_estado_ha, SpokenError),
                 "message": resp_estado_ha,
                 "expect_followup": should_expect_followup(resp_estado_ha),
             }
@@ -634,12 +636,15 @@ class IntentRouter:
                     rag_facts=fatos_relevantes,
                     external_context=contexto_web,
                 )
-                resposta = chamar_modelo(
-                    MODEL_CONVERSA,
-                    PROMPT_CONVERSA,
-                    mensagem,
-                    messages_override=msgs_web_rag,
-                )
+                if current_turn.get() is not None:
+                    resposta = ''.join(llm_client.chamar_stream_frases(MODEL_CONVERSA, msgs_web_rag)).strip()
+                else:
+                    resposta = chamar_modelo(
+                        MODEL_CONVERSA,
+                        PROMPT_CONVERSA,
+                        mensagem,
+                        messages_override=msgs_web_rag,
+                    )
 
             if resposta:
                 logger.info(f"Resposta IA (com suporte a tools/web): '{resposta[:80]}...'")
@@ -647,7 +652,7 @@ class IntentRouter:
                 conversation_memory.add_turn(mensagem, resposta)
                 return {
                     "intent": "conversation",
-                    "success": True,
+                    "success": not isinstance(resposta, SpokenError),
                     "message": resposta,
                     "expect_followup": should_expect_followup(resposta),
                 }
@@ -665,12 +670,13 @@ class IntentRouter:
             )
 
         # 3b. Conversa direta com Streaming por Frase Completa (menor latência até a voz sair)
-        if use_stream:
+        if use_stream or current_turn.get() is not None:
             frases_iter = llm_client.chamar_stream_frases(
                 modelo=MODEL_CONVERSA,
                 messages=messages,
             )
-            resposta_stream = falar_em_stream(frases_iter)
+            resposta_stream = (''.join(frases_iter).strip() if current_turn.get() is not None
+                               else falar_em_stream(frases_iter))
             if resposta_stream:
                 logger.info(f"Resposta IA transmitida em stream: '{resposta_stream[:80]}...'")
                 conversation_memory.add_turn(mensagem, resposta_stream)

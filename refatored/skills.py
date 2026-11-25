@@ -7,6 +7,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Any, Optional, List, Callable
 
+from refatored.command_result import SpokenError
 from refatored.config import CURRENT_SONG_FILE
 from refatored.local_intents import format_time_ptbr, get_weather_response
 from refatored.music import music_player
@@ -538,7 +539,7 @@ def execute_tool_call(
             "Tool call BLOQUEADA: '%s' não foi oferecida neste turno (permitidas: %s).",
             tool_name, sorted(allowed),
         )
-        return (
+        return SpokenError(
             f"Ferramenta '{tool_name}' não está disponível neste contexto. "
             "Responda ao usuário sem executar ações."
         )
@@ -557,7 +558,7 @@ def execute_tool_call(
 
     try:
         if tool_name == "consultar_clima":
-            return get_weather_response("previsão do tempo") or "Clima indisponível."
+            return get_weather_response("previsão do tempo") or SpokenError("Clima indisponível.")
 
         elif tool_name == "consultar_hora_atual":
             return format_time_ptbr(datetime.now())
@@ -570,14 +571,14 @@ def execute_tool_call(
             if acao == "stop":
                 return music_player.stop()
             elif acao == "next":
-                _, msg = music_player.next_music()
-                return msg
+                ok, msg = music_player.next_music()
+                return msg if ok else SpokenError(msg)
             elif acao == "continuous":
-                _, msg = music_player.start_continuous_play()
-                return msg
+                ok, msg = music_player.start_continuous_play()
+                return msg if ok else SpokenError(msg)
             else:
-                _, msg = music_player.play_random_music()
-                return msg
+                ok, msg = music_player.play_random_music()
+                return msg if ok else SpokenError(msg)
 
         elif tool_name == "consultar_estado_casa":
             alvo = str(args.get("nome_dispositivo", "")).strip()
@@ -598,7 +599,7 @@ def execute_tool_call(
             ok, msg = executar_comando_ha(comando)
             if ok and comando.get("target_name"):
                 conversation_memory.record_ha_target(comando["target_name"])
-            return f"Sucesso: {msg}" if ok else f"Falha: {msg}"
+            return f"Sucesso: {msg}" if ok else SpokenError(f"Falha: {msg}")
 
         elif tool_name == "agendar_timer":
             segundos = int(args.get("segundos", 60))
@@ -610,7 +611,7 @@ def execute_tool_call(
             fato = str(args.get("fato", "")).strip()
             cat = str(args.get("categoria", "geral")).strip() or "geral"
             if not fato:
-                return "Nenhum fato informado para salvar."
+                return SpokenError("Nenhum fato informado para salvar.")
             memory_store.add_memory(fato, category=cat)
             return f"Memória salva com sucesso: {fato}"
 
@@ -624,10 +625,10 @@ def execute_tool_call(
         elif tool_name == "pesquisar_na_web":
             consulta = str(args.get("consulta", "")).strip()[:300]
             if not consulta:
-                return "Consulta de busca vazia."
+                return SpokenError("Consulta de busca vazia.")
             return web_search_client.buscar_contexto_formatado(consulta)
 
-        return f"Ferramenta '{tool_name}' não reconhecida."
+        return SpokenError(f"Ferramenta '{tool_name}' não reconhecida.")
     except Exception as e:
         logger.error(f"Erro ao executar tool '{tool_name}': {e}")
-        return f"Erro ao executar ferramenta {tool_name}."
+        return SpokenError(f"Erro ao executar ferramenta {tool_name}.")

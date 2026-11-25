@@ -8,6 +8,7 @@ try:
 except ImportError:
     requests = None
 
+from refatored.command_result import SpokenError
 from refatored.config import (
     OPENWEATHER_KEY,
     OPENWEATHER_CITY,
@@ -172,11 +173,11 @@ def get_weather_response(mensagem: str) -> Optional[str]:
 
     if not OPENWEATHER_KEY:
         logger.warning("OPENWEATHER_KEY não configurada no ambiente.")
-        return "Minha chave de previsão do tempo não está configurada."
+        return SpokenError("Minha chave de previsão do tempo não está configurada.")
 
     if requests is None:
         logger.error("Biblioteca 'requests' não instalada.")
-        return "Biblioteca de conexão não disponível."
+        return SpokenError("Biblioteca de conexão não disponível.")
 
     cidade = OPENWEATHER_CITY
     url = "https://api.openweathermap.org/data/2.5/weather"
@@ -197,7 +198,7 @@ def get_weather_response(mensagem: str) -> Optional[str]:
                 resp.status_code,
                 sanitize_for_log(resp.text[:200]),
             )
-            return "Não consegui obter o clima agora. Tente mais tarde."
+            return SpokenError("Não consegui obter o clima agora. Tente mais tarde.")
 
         data = resp.json()
         main = data["main"]
@@ -218,10 +219,10 @@ def get_weather_response(mensagem: str) -> Optional[str]:
 
     except requests.exceptions.Timeout:
         logger.error("Timeout ao consultar OpenWeather.")
-        return "O serviço de clima demorou muito para responder."
+        return SpokenError("O serviço de clima demorou muito para responder.")
     except requests.exceptions.RequestException as error:
         logger.error("Erro de conexão ao consultar OpenWeather (%s).", type(error).__name__)
-        return "Não consegui obter as informações de clima no momento."
+        return SpokenError("Não consegui obter as informações de clima no momento.")
     except (IndexError, KeyError, TypeError, ValueError) as e:
         logger.error("Resposta inválida do OpenWeather: %s", e)
-        return "Não consegui obter as informações de clima no momento."
+        return SpokenError("Não consegui obter as informações de clima no momento.")

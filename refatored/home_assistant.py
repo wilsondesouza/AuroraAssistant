@@ -10,6 +10,7 @@ try:
 except ImportError:
     requests = None
 
+from refatored.command_result import SpokenError
 from refatored.config import HA_CA_BUNDLE, HA_URL, HEADERS_HA, HA_TIMEOUT, sanitize_for_log
 from refatored.conversation_memory import conversation_memory
 
@@ -848,14 +849,14 @@ def consultar_estado_dispositivo_ha(nome_dispositivo: str) -> str:
         else DEVICE_ALIASES.get(alvo_norm) or _match_target_device(alvo_norm)
     )
     if not canonico or canonico not in DEVICE_REGISTRY:
-        return "Olha, não encontrei esse dispositivo no meu cadastro da casa."
+        return SpokenError("Olha, não encontrei esse dispositivo no meu cadastro da casa.")
 
     device = DEVICE_REGISTRY[canonico]
     if device["domain"] == "automation":
         return f"O item {canonico} é uma automação de disparo rápido, então não guarda estado ligado ou desligado."
 
     if requests is None:
-        return "A biblioteca de conexão não está disponível para consultar o Home Assistant."
+        return SpokenError("A biblioteca de conexão não está disponível para consultar o Home Assistant.")
 
     entity_id = device["entity_id"]
     url = f"{HA_URL}/api/states/{entity_id}"
@@ -864,7 +865,7 @@ def consultar_estado_dispositivo_ha(nome_dispositivo: str) -> str:
         resp = requests.get(url, **_transport_options())
         if resp.status_code != 200:
             logger.warning(f"Consulta de estado HA retornou HTTP {resp.status_code} para {entity_id}")
-            return f"Não consegui conferir o estado de {canonico} no Home Assistant agora."
+            return SpokenError(f"Não consegui conferir o estado de {canonico} no Home Assistant agora.")
 
         dados = resp.json()
         state = str(dados.get("state", "")).lower()
@@ -888,20 +889,20 @@ def consultar_estado_dispositivo_ha(nome_dispositivo: str) -> str:
             )
         elif state in ("unavailable", "unknown"):
             conversation_memory.record_ha_target(canonico, state=state)
-            return f"Olha, a {canonico} aparece como indisponível ou sem sinal no Home Assistant agora."
+            return SpokenError(f"Olha, a {canonico} aparece como indisponível ou sem sinal no Home Assistant agora.")
         conversation_memory.record_ha_target(canonico, state=state)
         return f"O estado atual de {canonico} no Home Assistant é {state}."
     except (HAConfigError, requests.exceptions.SSLError) as e:
-        return _trust_failure(e)
+        return SpokenError(_trust_failure(e))
     except Exception as e:
         logger.error(f"Erro ao consultar estado de {entity_id}: {e}")
-        return "Tive um probleminha de conexão ao consultar o Home Assistant agora."
+        return SpokenError("Tive um probleminha de conexão ao consultar o Home Assistant agora.")
 
 
 def listar_dispositivos_ligados_ha() -> str:
     """Lista quais interruptores/luzes/TVs registrados no DEVICE_REGISTRY estão ligados."""
     if requests is None:
-        return "A biblioteca de conexão não está disponível no momento."
+        return SpokenError("A biblioteca de conexão não está disponível no momento.")
 
     # Mapear entity_id -> nome amigável apenas para entidades com estado real (não automações)
     mapa_entidades = {
@@ -914,11 +915,11 @@ def listar_dispositivos_ligados_ha() -> str:
     try:
         resp = requests.get(url, **_transport_options())
         if resp.status_code != 200:
-            return "Não consegui consultar a lista de estados do Home Assistant agora."
+            return SpokenError("Não consegui consultar a lista de estados do Home Assistant agora.")
 
         estados = resp.json()
         if not isinstance(estados, list):
-            return "Recebi uma resposta inesperada do Home Assistant."
+            return SpokenError("Recebi uma resposta inesperada do Home Assistant.")
 
         ligados: List[str] = []
         for item in estados:
@@ -941,10 +942,10 @@ def listar_dispositivos_ligados_ha() -> str:
         lista_txt = ", ".join(ligados[:-1]) + f" e {ligados[-1]}"
         return f"Conferi aqui em casa e estão ligadas: {lista_txt} — quer que eu desligue elas?"
     except (HAConfigError, requests.exceptions.SSLError) as e:
-        return _trust_failure(e)
+        return SpokenError(_trust_failure(e))
     except Exception as e:
         logger.error(f"Erro ao listar estados do Home Assistant: {e}")
-        return "Não consegui verificar os dispositivos do Home Assistant no momento."
+        return SpokenError("Não consegui verificar os dispositivos do Home Assistant no momento.")
 
 
 def parse_ha_state_query_local(mensagem: str) -> Optional[str]:

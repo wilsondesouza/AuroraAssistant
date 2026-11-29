@@ -6,6 +6,7 @@ import string
 import hashlib
 import logging
 import shutil
+import signal
 import subprocess
 import tempfile
 import threading
@@ -161,6 +162,7 @@ class MusicPlayer:
         self._monitor_thread: Optional[threading.Thread] = None
         self._play_continuously: bool = False
         self._current_song: Optional[Dict[str, Any]] = None
+        self._suspended: bool = False
 
     @property
     def is_playing(self) -> bool:
@@ -171,6 +173,53 @@ class MusicPlayer:
     def is_continuous(self) -> bool:
         with self._lock:
             return self._play_continuously
+
+    @property
+    def is_suspended(self) -> bool:
+        """Verdadeiro quando a faixa está congelada por SIGSTOP (ducking por pausa)."""
+        with self._lock:
+            return self._suspended
+
+    def suspend(self) -> bool:
+        """
+        Congela a faixa atual sem perder a posição (SIGSTOP).
+
+        Usado pelo backend de ducking "pause" quando não há controle de volume
+        independente para a música: em vez de abaixar, a faixa espera. SIGCONT
+        retoma exatamente do ponto em que parou — diferente de stop + play, que
+        reiniciaria a música do começo.
+        """
+        with self._lock:
+            proc = self._process
+            if proc is None or proc.poll() is not None:
+                return False
+            if self._suspended:
+                return True
+            try:
+                proc.send_signal(signal.SIGSTOP)
+            except (OSError, ValueError) as error:
+                logger.warning("Não foi possível suspender o player de música: %s", error)
+                return False
+            self._suspended = True
+            logger.debug("Player de música suspenso (SIGSTOP) para o ducking de voz.")
+            return True
+
+    def resume(self) -> bool:
+        """Retoma a faixa congelada por `suspend()` (SIGCONT)."""
+        with self._lock:
+            if not self._suspended:
+                return False
+            proc = self._process
+            self._suspended = False
+            if proc is None or proc.poll() is not None:
+                return False
+            try:
+                proc.send_signal(signal.SIGCONT)
+            except (OSError, ValueError) as error:
+                logger.warning("Não foi possível retomar o player de música: %s", error)
+                return False
+            logger.debug("Player de música retomado (SIGCONT).")
+            return True
 
     def _generate_auth_params(self) -> Dict[str, str]:
         """Gera parâmetros de autenticação com salt e token (Subsonic standard)."""
@@ -304,6 +353,14 @@ class MusicPlayer:
 
     def _stop_process_internal(self):
         """Para o processo de áudio com encerramento gracioso e timeout."""
+        # Um processo congelado por SIGSTOP não trata SIGTERM até receber SIGCONT:
+        # sem isso, o terminate() expira e só o SIGKILL (que ignora o stop) resolve.
+        if self._process is not None and self._suspended:
+            try:
+                self._process.send_signal(signal.SIGCONT)
+            except (OSError, ValueError):
+                pass
+        self._suspended = False
         if self._process and self._process.poll() is None:
             try:
                 self._process.terminate()

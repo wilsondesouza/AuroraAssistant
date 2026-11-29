@@ -1,7 +1,9 @@
 import re
 import json
+import time
 import logging
 import os
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from typing import Dict, Any, Optional, Tuple, List
 
@@ -641,7 +643,14 @@ def resolver_comando(intencao: Dict[str, Any]) -> Dict[str, Any]:
     # Whitelist de campos permitidos conforme o domínio. 'entity_id' NUNCA vem do payload da LLM.
     safe_data: Dict[str, Any] = {}
 
-    if action == "set_brightness":
+    if action in ("add_item", "remove_item", "update_item") and domain == "todo":
+        # Listas do Home Assistant (entidade `todo`): só o texto do item é aceito.
+        # Qualquer outra chave vinda da LLM é descartada — o entity_id continua
+        # vindo exclusivamente do DEVICE_REGISTRY.
+        item = parameters.get("item")
+        if isinstance(item, str) and item.strip():
+            safe_data["item"] = item.strip()[:200]
+    elif action == "set_brightness":
         # Validação do brilho
         if "brightness_pct" in parameters:
             try:
@@ -966,3 +975,282 @@ def parse_ha_state_query_local(mensagem: str) -> Optional[str]:
             return consultar_estado_dispositivo_ha(alvo)
 
     return None
+
+
+# ==========================================
+# LEITURA CRUA DE ENTIDADES (F4.1 — avisos proativos)
+# ==========================================
+# `consultar_estado_dispositivo_ha` só conhece o DEVICE_REGISTRY e devolve fala pronta.
+# Regra de aviso precisa do contrário: qualquer entity_id (inclusive sensor) e o dado
+# cru, para comparar número, estado e instante.
+
+def read_entity_state(entity_id: str) -> Optional[Dict[str, Any]]:
+    """
+    Estado cru de uma entidade: `{entity_id, state, attributes, last_changed}`.
+
+    Devolve `None` quando não há como responder (sem `requests`, HTTP != 200, JSON
+    estranho, URL inválida). Quem chama decide o que fazer com o silêncio — o motor de
+    avisos, por exemplo, pula o ciclo em vez de anunciar "não consegui".
+    """
+    entidade = (entity_id or "").strip()
+    if not entidade or "/" in entidade:
+        return None
+    if requests is None:
+        return None
+
+    try:
+        resp = requests.get(f"{HA_URL}/api/states/{entidade}", **_transport_options())
+    except HAConfigError:
+        logger.warning("HA_URL recusada ao consultar %s.", entidade)
+        return None
+    except Exception as exc:  # noqa: BLE001 — rede: qualquer falha é "não sei"
+        logger.debug("Falha ao consultar %s: %s", entidade, sanitize_for_log(str(exc)))
+        return None
+
+    if resp.status_code != 200:
+        logger.debug("Consulta de %s retornou HTTP %s.", entidade, resp.status_code)
+        return None
+
+    try:
+        dados = resp.json()
+    except ValueError:
+        logger.debug("Resposta de %s não é JSON.", entidade)
+        return None
+    if not isinstance(dados, dict) or "state" not in dados:
+        logger.debug("Resposta de %s sem campo state.", entidade)
+        return None
+
+    atributos = dados.get("attributes")
+    return {
+        "entity_id": dados.get("entity_id") or entidade,
+        "state": str(dados.get("state", "")),
+        "attributes": atributos if isinstance(atributos, dict) else {},
+        "last_changed": dados.get("last_changed"),
+    }
+
+
+def fetch_all_states() -> Optional[Dict[str, Dict[str, Any]]]:
+    """
+    Snapshot de todas as entidades (`/api/states`), indexado por entity_id.
+
+    Serve para o motor de avisos semear o cache no start e para o modo de contingência
+    por polling. `None` quando o HA não respondeu.
+    """
+    if requests is None:
+        return None
+    try:
+        resp = requests.get(f"{HA_URL}/api/states", **_transport_options())
+    except HAConfigError:
+        logger.warning("HA_URL recusada ao listar estados.")
+        return None
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Falha ao listar estados do HA: %s", sanitize_for_log(str(exc)))
+        return None
+
+    if resp.status_code != 200:
+        return None
+    try:
+        lista = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(lista, list):
+        return None
+
+    snapshot: Dict[str, Dict[str, Any]] = {}
+    for item in lista:
+        if not isinstance(item, dict) or not item.get("entity_id"):
+            continue
+        atributos = item.get("attributes")
+        snapshot[item["entity_id"]] = {
+            "entity_id": item["entity_id"],
+            "state": str(item.get("state", "")),
+            "attributes": atributos if isinstance(atributos, dict) else {},
+            "last_changed": item.get("last_changed"),
+        }
+    return snapshot
+
+
+def websocket_url() -> Optional[str]:
+    """URL do WebSocket do HA derivada de HA_URL (`http`→`ws`, `https`→`wss`)."""
+    try:
+        uri = urlsplit(HA_URL)
+        _ = uri.port
+    except ValueError:
+        return None
+    if not uri.hostname or uri.scheme not in ("http", "https"):
+        return None
+    esquema = "wss" if uri.scheme == "https" else "ws"
+    porta = f":{uri.port}" if uri.port else ""
+    return f"{esquema}://{uri.hostname}{porta}/api/websocket"
+
+
+# ==========================================
+# WEBSOCKET COMO TRANSPORTE DE CONSULTA (F4.2 — insights)
+# ==========================================
+# A F4.1 usa WebSocket só para receber eventos. Estatística de longo prazo, porém, só
+# existe como comando do WebSocket (`recorder/statistics_during_period`) — não há rota
+# REST equivalente. Daí este pedaço: conectar, autenticar, mandar comando com `id` e
+# esperar o `result` daquele `id`.
+
+class HAWebSocketError(Exception):
+    """Falha de conexão/auth/comando no WebSocket do HA."""
+
+
+def ws_connect(timeout: float = 10.0):
+    """
+    Conexão autenticada com o WebSocket do HA (pronta para receber comandos).
+
+    Devolve o objeto do `websocket-client`; quem chama é dono do `close()`.
+    Levanta `HAWebSocketError` com motivo curto — nunca propaga stack de rede para a fala.
+    """
+    try:
+        import websocket  # type: ignore
+    except Exception as exc:  # noqa: BLE001
+        raise HAWebSocketError("websocket-client não instalado") from exc
+
+    from refatored.config import HA_TOKEN
+
+    if not HA_TOKEN:
+        raise HAWebSocketError("HA_TOKEN vazio")
+
+    url = websocket_url()
+    if not url:
+        raise HAWebSocketError("HA_URL sem host utilizável")
+
+    try:
+        ws = websocket.create_connection(url, timeout=timeout)
+    except Exception as exc:  # noqa: BLE001
+        raise HAWebSocketError(f"não conectou ({sanitize_for_log(str(exc))})") from exc
+
+    try:
+        primeira = json.loads(ws.recv())
+        if not isinstance(primeira, dict) or primeira.get("type") != "auth_required":
+            raise HAWebSocketError("protocolo inesperado na abertura")
+        ws.send(json.dumps({"type": "auth", "access_token": HA_TOKEN}))
+        resposta = json.loads(ws.recv())
+        if not isinstance(resposta, dict) or resposta.get("type") != "auth_ok":
+            raise HAWebSocketError("token recusado pelo Home Assistant")
+        return ws
+    except HAWebSocketError:
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+        raise
+    except Exception as exc:  # noqa: BLE001
+        try:
+            ws.close()
+        except Exception:  # noqa: BLE001
+            pass
+        raise HAWebSocketError(f"handshake falhou ({sanitize_for_log(str(exc))})") from exc
+
+
+def ws_command(ws, payload: Dict[str, Any], *, command_id: int = 1, timeout: float = 20.0) -> Any:
+    """
+    Envia um comando e devolve o `result` daquele `id`.
+
+    Mensagens de outros tipos (eventos, `pong`) são ignoradas: a conexão de consulta é
+    separada da de eventos, mas o HA pode mandar ruído e um `KeyError` aqui viraria
+    "não consegui" na cara do usuário sem motivo.
+    """
+    mensagem = dict(payload)
+    mensagem["id"] = command_id
+    try:
+        ws.send(json.dumps(mensagem))
+    except Exception as exc:  # noqa: BLE001
+        raise HAWebSocketError(f"falha ao enviar comando ({sanitize_for_log(str(exc))})") from exc
+
+    limite = time.monotonic() + timeout
+    while time.monotonic() < limite:
+        try:
+            bruto = ws.recv()
+        except Exception as exc:  # noqa: BLE001
+            raise HAWebSocketError(f"conexão caiu ({sanitize_for_log(str(exc))})") from exc
+        if bruto in (None, "", b""):
+            raise HAWebSocketError("conexão encerrada durante a consulta")
+        try:
+            resposta = json.loads(bruto)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(resposta, dict) or resposta.get("id") != command_id:
+            continue
+        if resposta.get("type") != "result":
+            continue
+        if not resposta.get("success", False):
+            erro = resposta.get("error") or {}
+            motivo = erro.get("message") if isinstance(erro, dict) else str(erro)
+            raise HAWebSocketError(f"o Home Assistant recusou o comando ({motivo or 'sem motivo'})")
+        return resposta.get("result")
+    raise HAWebSocketError("o Home Assistant não respondeu a tempo")
+
+
+def history_period(
+    entity_id: str,
+    start: datetime,
+    end: datetime,
+    *,
+    minimal: bool = True,
+) -> Optional[List[Dict[str, Any]]]:
+    """
+    Histórico de estados de UMA entidade (UTC) via REST.
+
+    Devolve a lista já achatada em `[{state, when}]`, sem atributos — é o que as
+    durações e os horários usam. `None` quando não há como saber (rede/HTTP/JSON).
+    """
+    if requests is None or not entity_id:
+        return None
+
+    query = {
+        "filter_entity_id": entity_id,
+        "end_time": start_utc_iso(end),
+    }
+    if minimal:
+        query["minimal_response"] = ""
+        query["no_attributes"] = ""
+
+    try:
+        resp = requests.get(
+            f"{HA_URL}/api/history/period/{start_utc_iso(start)}",
+            params=query,
+            **_transport_options(),
+        )
+    except HAConfigError:
+        logger.warning("HA_URL recusada ao pedir histórico de %s.", entity_id)
+        return None
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Falha no histórico de %s: %s", entity_id, sanitize_for_log(str(exc)))
+        return None
+
+    if resp.status_code != 200:
+        logger.debug("Histórico de %s retornou HTTP %s.", entity_id, resp.status_code)
+        return None
+
+    try:
+        dados = resp.json()
+    except ValueError:
+        return None
+    if not isinstance(dados, list):
+        return None
+
+    # A resposta é uma lista de listas (uma por entidade filtrada).
+    amostras: List[Dict[str, Any]] = []
+    for bloco in dados:
+        if not isinstance(bloco, list):
+            continue
+        for item in bloco:
+            if not isinstance(item, dict) or "state" not in item:
+                continue
+            quando = item.get("last_changed") or item.get("last_updated")
+            if not quando:
+                continue
+            amostras.append({"state": str(item["state"]), "when": quando})
+
+    amostras.sort(key=lambda a: a["when"])
+    return amostras
+
+
+def start_utc_iso(momento: datetime) -> str:
+    """ISO-8601 em UTC, do jeito que a API do HA aceita na URL."""
+    if momento.tzinfo is None:
+        momento = momento.replace(tzinfo=timezone.utc)
+    return momento.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S+00:00")

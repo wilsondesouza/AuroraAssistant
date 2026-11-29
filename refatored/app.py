@@ -19,6 +19,22 @@ from refatored.config import (
     CONTINUOUS_MAX_TURNS,
     CONTINUOUS_LISTEN_TIMEOUT,
 )
+from refatored import (
+    audio_manager,
+    barge_in,
+    insights,
+    kitchen,
+    proactive,
+    family_messages,
+    lists,
+    notifier,
+    reminders,
+    routines,
+    scheduler,
+    storage,
+    telegram_bot,
+    telegram_router,
+)
 from refatored.domus_bridge import TURN_LOCK, running_bridge, stop_mobile_intake
 from refatored.speech_input import speech_input
 from refatored.speech_output import play_confirmation, play_error, falar
@@ -46,10 +62,100 @@ def configure_output_encoding():
 
 
 def _shutdown_services():
-    """Encerra reprodução de música e timers pendentes com segurança."""
+    """Encerra reprodução de música, timers e canais remotos com segurança."""
     stop_mobile_intake()  # um POST não pode recriar um timer/player após a limpeza
+    proactive.stop()      # para a varredura e o WebSocket antes de fechar o banco
+    scheduler.stop()      # nenhum job novo dispara durante o encerramento
+    telegram_bot.stop()   # para o polling antes de fechar o banco de estado
     music_player.stop()
     timer_manager.cancel_all()
+
+
+def _register_telegram_commands() -> None:
+    """
+    Comandos mínimos do canal remoto.
+
+    Servem de contrato para as próximas fases (F2 acrescentou `/lista` e `/recados`,
+    F3.1 acrescentou `/rotinas`).
+    Tudo devolve texto simples: a tela do celular aceita formatação, mas markdown
+    quebrado no Telegram é pior do que texto limpo.
+    """
+    def _linha_avisos() -> str:
+        return proactive.status_line()
+
+    def _ajuda(_chat_id: str, _args: str, _ctx: dict) -> str:
+        return (
+            "Aurora por aqui. Nesta versão eu sei fazer isto:\n"
+            "/status — como estou agora\n"
+            "/lista — listas de compras e tarefas\n"
+            "/lembretes — agenda e lembretes ativos\n"
+            "/recados — recados pendentes\n"
+            "/rotinas — rotinas e cenas da casa\n"
+            "/avisos — avisos proativos da casa (/avisos testar <regra>)\n"
+            "/insights <pergunta> — energia, tempo ligado, horário de abertura\n"
+            "Modo cozinha por voz: \"vamos fazer bolo de cenoura\" e depois "
+            "\"próximo\", \"repete\", \"ingredientes\", \"sair do modo cozinha\".\n"
+            "/anuncia <texto> — fala na casa agora\n"
+            "/ajuda — esta mensagem\n\n"
+            "Avisos proativos: eu vigio sensores do Home Assistant e só falo do que importa "
+            "(\"testa o aviso da porta\" conferir a leitura)."
+        )
+
+    def _status(_chat_id: str, _args: str, _ctx: dict) -> str:
+        volume = audio_manager.get_volume()
+        linhas = [
+            "Aurora no ar.",
+            f"Volume: {volume}%" if volume is not None else "Volume: indisponível",
+            "Modo noturno: ligado" if audio_manager.is_night_mode() else "Modo noturno: desligado",
+            f"Música: {'tocando' if music_player.is_playing else 'parada'}",
+            f"Ducking: {audio_manager.ducking_status()['backend']}",
+            f"Agenda: {len(scheduler.snapshot())} job(s) pendente(s)",
+            f"Lista de compras: {lists.count('compras')} item(ns)",
+            f"Lembretes: {reminders.count_active()} ativo(s)",
+            f"Recados: {family_messages.count_pending()} pendente(s)",
+            f"Rotinas: {routines.count()} ativa(s)",
+            "Modo cozinha: "
+            + (
+                f"receita aberta ({kitchen.status()['open']}, passo {kitchen.status()['step']})"
+                if kitchen.active()
+                else f"{kitchen.status()['recipes']} receita(s) no arquivo"
+            ),
+            _linha_avisos(),
+            insights.status_line(),
+            "Barge-in: "
+            + (
+                "ativo"
+                if barge_in.status()["available"]
+                else ("desligado" if not barge_in.ENABLED else "sem microfone")
+            ),
+        ]
+        return "\n".join(linhas)
+
+    telegram_bot.register_command("ajuda", _ajuda)
+    telegram_bot.register_command("start", _ajuda)
+    telegram_bot.register_command("status", _status)
+
+    # /lista: consultar e adicionar itens direto do mercado (Fase 2).
+    lists.register_telegram_commands()
+
+    # /lembrete(s) e botões de confirmação (Fase 2).
+    reminders.register_telegram_commands()
+
+    # /recados, /recado e /anuncia (Fase 2).
+    family_messages.register_telegram_commands()
+
+    # /rotinas e /rotina (Fase 3): listar, executar, criar, ligar/desligar e apagar.
+    routines.register_telegram_commands()
+
+    # /avisos (Fase 4): listar, ligar/desligar e testar os avisos proativos.
+    proactive.register_telegram_commands()
+
+    # /insights (Fase 4): energia, tempo ligado e horário de abertura por texto.
+    insights.register_telegram_commands()
+
+    # Texto livre (F4.3): instala o roteador DEPOIS de as features registrarem os
+    # passos — a ordem da cadeia é a ordem de registro.
+    telegram_router.install()
 
 
 def _install_signal_handlers():
@@ -162,6 +268,16 @@ def run_voice_mode():
 
     while True:
         try:
+            # Barge-in: "Aurora, para... aumenta o volume" já é a ativação. O comando
+            # capturado entra no fluxo normal, sem exigir a wake word de novo.
+            capturado = barge_in.pending_command()
+            if capturado:
+                logger.info("Processando comando capturado no barge-in.")
+                with TURN_LOCK:
+                    resultado = intent_router.processar_mensagem(capturado, is_followup=False)
+                    _executar_loop_followup_voz(resultado)
+                continue
+
             if speech_input.aguardar_ativacao():
                 # Não abrir o microfone sobre uma resposta móvel; não segurar o lock
                 # durante a espera ociosa pela palavra de ativação.
@@ -213,6 +329,42 @@ def main():
     for servico, ok in status.items():
         marcador = "✓" if ok else "✗"
         logger.info(f"  [{marcador}] {servico.upper()}")
+
+    # Banco de estado das features 2.x: schema idempotente na subida.
+    storage.migrate()
+
+    # Camada de áudio: earcons, volume do Modo Noturno e log do backend de ducking.
+    audio_manager.initialize()
+
+    # Barge-in: só loga disponibilidade (o microfone é aberto durante cada fala).
+    barge_in.start()
+
+    # Modo cozinha: loga quantas receitas existem (arquivo é opcional).
+    kitchen.start()
+
+    # Avisos proativos: WebSocket do HA em thread própria (contingência por REST).
+    proactive.start()
+
+    # Insights: só loga o registro de sensores (as consultas são sob demanda).
+    insights.start()
+
+    # Canal remoto (Telegram) + notifier: o notifier fala sob o mesmo TURN_LOCK da voz.
+    notifier.set_turn_lock(TURN_LOCK)
+    _register_telegram_commands()
+    notifier.start()
+
+    # Recados: banco + comandos do Telegram + mapa de moradores.
+    family_messages.start()
+
+    # Rotinas: banco + config/routines.json (o arquivo manda no boot) + handlers.
+    routines.start()
+
+    # Lembretes: handlers do scheduler e botões do Telegram ANTES de o motor subir,
+    # senão um lembrete vencido enquanto o processo subia viraria "job sem handler".
+    reminders.start()
+
+    # Motor de jobs persistentes: recupera atrasados e passa a vigiar a fila.
+    scheduler.start()
 
     with running_bridge():
         if args.cli:

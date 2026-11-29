@@ -1,0 +1,26 @@
+{
+  "_comentario": "Copie para config/family.json e preencha. O arquivo real é ignorado pelo git (tem chat_id).",
+  "_como_usar": [
+    "name: nome falado e exibido.",
+    "article: \"o\" ou \"a\" — só para concordar \"do João\" / \"da Maria\". Sem ele, usa \"de\".",
+    "aliases: outras formas que a Aurora deve reconhecer (sem acento, minúsculas).",
+    "telegram_chat_id: precisa estar em TELEGRAM_ALLOWED_CHAT_IDS, senão o envio é recusado.",
+    "person_entity: entidade person.* do Home Assistant, usada na entrega por presença (Fase 4)."
+  ],
+  "members": {
+    "joao": {
+      "name": "João",
+      "article": "o",
+      "aliases": ["joão", "joãozinho", "jão"],
+      "telegram_chat_id": "123456789",
+      "person_entity": "person.joao"
+    },
+    "maria": {
+      "name": "Maria",
+      "article": "a",
+      "aliases": ["maria", "mariazinha"],
+      "telegram_chat_id": "",
+      "person_entity": "person.maria"
+    }
+  }
+}

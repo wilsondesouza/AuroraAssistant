@@ -22,6 +22,7 @@ feedparser>=6.0        # F-12 notícias por RSS
 trafilatura>=1.8       # F-17 extração de texto de páginas web
 icalendar>=5.0         # F-11 agenda via ICS/CalDAV
 cryptography>=42       # SEC-06 criptografia da Memória da Casa em repouso
+websocket-client>=1.7  # F4.1 avisos proativos (WebSocket state_changed do HA)
 
 # NOTA: não há dependência de numpy/torch no projeto por decisão de arquitetura
 # (Mini-RAG em Python puro). Mantenha assim: o H6 agradece.

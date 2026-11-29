@@ -1,0 +1,33 @@
+{
+  "_comentario": [
+    "Registro de sensores dos insights da F4.2. Copie para config/home_insights.json.",
+    "Os entity_id abaixo são EXEMPLOS: troque pelos seus (Configurações > Dispositivos).",
+    "Sem registro, a Aurora diz que não tem sensores cadastrados — ela não sai caçando",
+    "sensor.* no seu Home Assistant, porque nome de entidade não é contrato.",
+    "",
+    "energy_sensors: sensores de energia ACUMULADA (kWh, state_class total/total_increasing).",
+    "  Precisa de estatística de longo prazo do recorder — sem ela, a resposta avisa.",
+    "power_sensors: potência instantânea (W ou kW) para 'tem algo gastando muito agora'.",
+    "door_sensors: sensores de abertura (on/off, device_class door/window) para horários.",
+    "on_off_entities: o que pode ficar ligado (switch, climate, media_player) para duração.",
+    "high_power_watts: limiar do 'gastando muito' (padrão 500 W)."
+  ],
+  "energy_sensors": {
+    "casa": "sensor.energia_casa_kwh",
+    "ar-condicionado": "sensor.energia_ar_kwh"
+  },
+  "power_sensors": {
+    "ar-condicionado": "sensor.potencia_ar",
+    "geladeira": "sensor.potencia_geladeira",
+    "máquina de lavar": "sensor.potencia_lavanderia"
+  },
+  "door_sensors": {
+    "porta da frente": "binary_sensor.porta_frente",
+    "porta da sala": "binary_sensor.porta_sala"
+  },
+  "on_off_entities": {
+    "ar-condicionado": "climate.ar_quarto",
+    "máquina de lavar": "switch.lavanderia"
+  },
+  "high_power_watts": 500
+}

@@ -21,6 +21,7 @@ service-account*.json
 
 # --- Dados gerados em runtime -------------------------------------------------
 config/memory/
+config/state/
 config/music/*.json
 config/music/*.txt
 logs/
@@ -48,3 +49,22 @@ refatored/speech_input_copy.py
 !requirements.txt
 !README.md
 !refatored/tests/
+
+# Documentação e assets de áudio fazem parte do projeto, mesmo com *.md/*.txt/*.wav
+# bloqueados acima por precaução com segredos colados em arquivos de texto.
+!docs/
+!docs/**/*.md
+!docs/**/*.txt
+!config/**/*.md
+# Modelo do mapa de moradores (o config/family.json real tem chat_id e fica fora)
+!config/family.example.json
+# Modelo das rotinas (o config/routines.json real é configuração da casa e fica fora)
+!config/routines.example.json
+# Modelo das receitas do modo cozinha
+!config/recipes.example.json
+# Modelo dos avisos proativos (o config/proactive_rules.json é da casa)
+!config/proactive_rules.example.json
+# Modelo do registro de sensores dos insights (o .json real é da casa)
+!config/home_insights.example.json
+!config/audio/
+!config/audio/**/*.wav

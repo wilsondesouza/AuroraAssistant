@@ -107,6 +107,17 @@ class SpeechInputManager:
         self._initialized = True
         return True
 
+    def ensure_ready(self) -> bool:
+        """
+        Garante o reconhecedor pronto sem reabrir microfone.
+
+        O barge-in precisa transcrever um buffer já capturado (`sr.AudioData`), e para
+        isso só precisa do `Recognizer` — não do dispositivo de entrada.
+        """
+        if self._initialized and self._recognizer is not None:
+            return True
+        return self.initialize()
+
     def calibrate_ambient_noise(self, duration: float = 0.6):
         """Calibra ruído de fundo do ambiente uma única vez na inicialização."""
         if not self._recognizer or not self._sr_module:

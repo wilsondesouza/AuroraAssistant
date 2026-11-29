@@ -1,0 +1,44 @@
+{
+  "_comentario": [
+    "Avisos proativos da Aurora (F4.1). Copie para config/proactive_rules.json.",
+    "Os entity_id abaixo são EXEMPLOS: troque pelos seus (Configurações > Dispositivos no HA).",
+    "Valide cada um antes de confiar: 'Aurora, testa o aviso da porta'.",
+    "condition.type: state (com 'is') | above | below (com 'value' numérico).",
+    "for_minutes: quanto tempo a condição precisa se sustentar antes de avisar.",
+    "after_above/after_below: exige que a entidade já tenha passado por aquele patamar",
+    "(é o que separa 'a máquina terminou' de 'a máquina nunca ligou').",
+    "priority: low | normal | critical (no Modo Noturno só critical fala).",
+    "channel: voice | telegram | both | auto. cooldown_minutes: intervalo mínimo entre avisos."
+  ],
+  "rules": {
+    "porta-aberta": {
+      "name": "porta da sala",
+      "entity_id": "binary_sensor.porta_sala",
+      "condition": { "type": "state", "is": "on", "for_minutes": 10 },
+      "message": "A porta da sala está aberta há mais de dez minutos.",
+      "priority": "normal",
+      "channel": "both",
+      "cooldown_minutes": 30,
+      "earcon_when_night": "notify"
+    },
+    "maquina-terminou": {
+      "name": "máquina de lavar",
+      "entity_id": "sensor.potencia_lavanderia",
+      "condition": { "type": "below", "value": 5, "for_minutes": 3, "after_above": 50 },
+      "message": "A máquina de lavar terminou.",
+      "priority": "normal",
+      "channel": "voice",
+      "cooldown_minutes": 120
+    },
+    "forno-quente": {
+      "name": "forno",
+      "entity_id": "sensor.temperatura_forno",
+      "condition": { "type": "above", "value": 220, "for_minutes": 1 },
+      "message": "O forno passou de duzentos e vinte graus.",
+      "priority": "critical",
+      "channel": "both",
+      "cooldown_minutes": 60,
+      "enabled": false
+    }
+  }
+}

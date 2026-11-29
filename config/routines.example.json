@@ -1,0 +1,56 @@
+{
+  "_comentario": [
+    "Rotinas e cenas da Aurora (F3.1). Copie para config/routines.json.",
+    "O arquivo MANDA no boot: nome, enabled e passos são reaplicados a cada",
+    "início. Rotinas criadas por voz e não listadas aqui continuam existindo.",
+    "Tipos de passo: ha | speak | briefing | music | night_mode | open_check | delay.",
+    "Em 'ha', 'target' é o NOME do dispositivo como está no DEVICE_REGISTRY do",
+    "refatored/home_assistant.py (ex.: 'luz da sala') — nunca um entity_id."
+  ],
+  "routines": {
+    "cinema": {
+      "name": "Cinema",
+      "enabled": true,
+      "steps": [
+        {
+          "kind": "ha",
+          "payload": {
+            "target": "luz da sala",
+            "action": "turn_off"
+          }
+        },
+        {
+          "kind": "ha",
+          "payload": {
+            "target": "luz da varanda",
+            "action": "turn_on"
+          }
+        },
+        {
+          "kind": "speak",
+          "payload": {
+            "text": "O cinema vai começar."
+          }
+        }
+      ]
+    },
+    "boa-noite": {
+      "name": "Boa noite",
+      "enabled": false,
+      "steps": [
+        {
+          "kind": "open_check",
+          "payload": {
+            "targets": []
+          }
+        },
+        {
+          "kind": "night_mode",
+          "payload": {
+            "enabled": true
+          }
+        }
+      ]
+    }
+  }
+}

@@ -48,11 +48,31 @@ _RE_TIMER_STATUS = re.compile(
     re.IGNORECASE,
 )
 
+# Timer nomeado: "cancela o timer do molho" precisa vir ANTES do cancelamento geral,
+# senão o plural implícito do regex antigo derrubaria todos os timers.
+_RE_TIMER_CANCEL_NAMED = re.compile(
+    r"\b(?:cancela(?:r)?|para(?:r)?|desativa(?:r)?|apaga(?:r)?|remove(?:r)?)\s+"
+    r"(?:o\s+|a\s+)?timer\s+(?P<nome>(?:do|da|de|pro|pra|para\s+o|para\s+a)\s+.+?)"
+    r"\s*[.!?]*$",
+    re.IGNORECASE,
+)
+
+_RE_TIMER_QUANTO_FALTA_NAMED = re.compile(
+    r"\b(?:quanto\s+(?:tempo\s+)?falta|quanto\s+falta)\s+"
+    r"(?:no|pro|pra|para\s+o|para\s+a|do|da|de)\s+timer\s+"
+    r"(?P<nome>(?:do|da|de|pro|pra|para\s+o|para\s+a)\s+.+?)\s*[.!?]*$",
+    re.IGNORECASE,
+)
+
 _RE_TIMER_CREATE = re.compile(
     r"\b(?:coloca(?:r)?\s+um\s+timer|marca(?:r)?\s+um\s+timer|inicia(?:r)?\s+(?:um\s+)?timer|"
-    r"cria(?:r)?\s+(?:um\s+)?timer|define\s+um\s+timer|timer\s+de|"
+    r"cria(?:r)?\s+(?:um\s+)?timer|define\s+um\s+timer|timer\s+(?:de|do|da|pro|pra)\b|"
     r"cron[ôo]metro\s+de|me\s+avisa(?:r)?\s+(?:daqui\s+a|em)|"
-    r"me\s+lembra(?:r)?\s+(?:daqui\s+a|em)|avisa(?:r)?\s+daqui\s+a)\b",
+    r"me\s+lembra(?:r)?\s+(?:daqui\s+a|em)|avisa(?:r)?\s+daqui\s+a|"
+    # "me lembra de tomar remédio em 2 minutos": o assunto entre o gatilho e a duração.
+    r"me\s+lembra(?:r)?\s+de\s+.{0,60}?\b(?:em|daqui\s+a)\s+\d|"
+    # "daqui a 5 minutos me avisa": duração antes do gatilho.
+    r"(?:daqui\s+a|em)\s+\d.{0,40}?\bme\s+(?:avisa|lembra))\b",
     re.IGNORECASE,
 )
 
@@ -127,17 +147,75 @@ def _extract_duration_and_reason(texto: str) -> Optional[tuple[int, str]]:
     )
     if m_reason:
         motivo = m_reason.group(1).strip().rstrip(".!?")
+    else:
+        # "me lembra de tomar remédio em 2 minutos": o assunto vem antes da duração.
+        antes = re.search(
+            r"me\s+lembra(?:r)?\s+de\s+(.+?)\s+(?:em|daqui\s+a)\s+\d",
+            texto.strip(),
+            flags=re.IGNORECASE,
+        )
+        if antes:
+            motivo = antes.group(1).strip().rstrip(".!?")
 
     return total_sec, motivo
 
 
-def _default_timer_alert(motivo: str) -> None:
+_RE_TIMER_LABEL = re.compile(
+    r"\btimer\s+(?P<label>(?:do|da|de|dos|das|pro|pra|para\s+o|para\s+a)\s+[a-zà-ú][a-zà-ú0-9 ]*?)"
+    r"(?=\s*$|\s+(?:de\s+)?\d|\s+(?:meia|um|uma|dois|duas|tr\êes|tres|quatro|cinco|seis|"
+    r"sete|oito|nove|dez|quinze|vinte|trinta|quarenta|cinquenta)\b)",
+    re.IGNORECASE,
+)
+
+_RE_TIMER_LABEL_FINAL = re.compile(
+    r"\btimer\b.*\b(?P<label>(?:pro|pra|para\s+o|para\s+a|do|da)\s+[a-zà-ú][a-zà-ú0-9 ]*?)"
+    r"\s*[.!?]*$",
+    re.IGNORECASE,
+)
+
+_RE_UNIDADE_TEMPO = re.compile(r"\b(?:horas?|minutos?|min|segundos?|seg)\b", re.IGNORECASE)
+
+
+def _extract_timer_label(texto: str) -> str:
+    """
+    Extrai o nome do timer falado, com a preposição: "do bolo", "da air fryer".
+
+    Ordem importa: primeiro o nome **depois** de "timer" (a forma mais comum), depois
+    no fim da frase ("40 minutos pro bolo").
+    """
+    for padrao in (_RE_TIMER_LABEL, _RE_TIMER_LABEL_FINAL):
+        match = padrao.search(texto)
+        if not match:
+            continue
+        candidato = re.sub(r"\s+", " ", match.group("label")).strip().rstrip(".!?")
+        # "pro café" vira "do café": a fala depois ("Timer do café", "Terminou o timer
+        # do café") fica natural sem repetir a preposição falada.
+        candidato = re.sub(
+            r"^(?:pro|para\s+o)\s+", "do ", candidato, flags=re.IGNORECASE
+        )
+        candidato = re.sub(
+            r"^(?:pra|para\s+a)\s+", "da ", candidato, flags=re.IGNORECASE
+        )
+        if not candidato or re.search(r"\d", candidato):
+            continue
+        if _RE_UNIDADE_TEMPO.search(candidato):
+            continue
+        return candidato
+    return ""
+
+
+def _default_timer_alert(motivo: str, label: str = "") -> None:
     """
     Alerta sonoro padrão ao disparar um timer:
     Toca o bip de confirmação + fala o aviso em voz alta (com boost ALSA automático).
+
+    Com `label` ("do molho") a frase fica natural: "Terminou o timer do molho!" — sem
+    o label, o motivo livre continua sendo encaixado como antes.
     """
     play_confirmation(blocking=True)
-    if motivo:
+    if label:
+        falar(f"Terminou o timer {label}!")
+    elif motivo:
         falar(f"Olha só, já deu o tempo que você pediu pra {motivo}!")
     else:
         falar("Atenção! O tempo do seu timer acabou!")
@@ -152,9 +230,18 @@ class TimerManager:
         self._next_id = 1
         self._alert_callback = alert_callback or _default_timer_alert
 
-    def schedule(self, seconds: int, reason: str = "") -> tuple[int, str]:
+    def schedule(self, seconds: int, reason: str = "", label: str = "") -> tuple[int, str]:
+        """
+        Agenda um timer. `label` é o nome curto falado ("do molho"); `reason` é o
+        motivo livre ("tirar o bolo do forno"). Sem label, o motivo vira label.
+        """
         duracao = max(1, min(86400, int(seconds)))
         motivo_limpo = (reason or "").strip()
+        rotulo = (label or "").strip()
+        if not rotulo and motivo_limpo:
+            # Compatível com o comportamento antigo: o motivo sempre pôde ser chamado
+            # pelo nome no alerta e na listagem.
+            rotulo = ""
 
         with self._lock:
             tid = self._next_id
@@ -165,6 +252,7 @@ class TimerManager:
             self._timers[tid] = {
                 "id": tid,
                 "reason": motivo_limpo,
+                "label": rotulo,
                 "deadline": deadline,
                 "duration": duracao,
                 "timer": timer_obj,
@@ -172,8 +260,12 @@ class TimerManager:
             timer_obj.start()
 
         dur_txt = _format_duration_ptbr(duracao)
-        logger.info(f"Timer #{tid} agendado para {duracao}s (motivo='{motivo_limpo}')")
-        if motivo_limpo:
+        logger.info(
+            f"Timer #{tid} agendado para {duracao}s (label='{rotulo}', motivo='{motivo_limpo}')"
+        )
+        if rotulo:
+            msg = f"Combinado! Timer {rotulo} marcado pra {dur_txt}."
+        elif motivo_limpo:
             msg = f"Combinado! Marquei {dur_txt} aqui pra te avisar de {motivo_limpo}."
         else:
             msg = f"Combinado! Timer de {dur_txt} iniciado."
@@ -186,12 +278,68 @@ class TimerManager:
             if entry is None:
                 return
             motivo = entry.get("reason", "")
+            rotulo = entry.get("label", "")
 
-        logger.info(f"Disparando Timer #{timer_id} (motivo='{motivo}')!")
+        logger.info(f"Disparando Timer #{timer_id} (label='{rotulo}', motivo='{motivo}')!")
         try:
-            self._alert_callback(motivo)
+            self._alert_callback(motivo, rotulo)
         except Exception as e:
             logger.error(f"Erro ao reproduzir alerta do timer #{timer_id}: {e}")
+
+    def _normalizar_nome(self, texto: str) -> str:
+        """Compara nomes sem acento/caixa e sem a preposição inicial ("do bolo" == "bolo")."""
+        from refatored.kitchen import normalize  # função pura, sem efeito colateral
+
+        limpo = normalize(texto)
+        return re.sub(r"^(?:do|da|de|dos|das|pro|pra|para o|para a)\s+", "", limpo)
+
+    def find(self, nome: str) -> Optional[Dict[str, Any]]:
+        """Timer cujo label casa com o nome falado (contém, sem acento)."""
+        alvo = self._normalizar_nome(nome)
+        if not alvo:
+            return None
+        with self._lock:
+            ativos = list(self._timers.values())
+        for entry in ativos:
+            rotulo = entry.get("label") or ""
+            if not rotulo:
+                continue
+            if self._normalizar_nome(rotulo) == alvo or alvo in self._normalizar_nome(rotulo):
+                return dict(entry)
+        return None
+
+    def remaining(self, nome: str) -> Optional[int]:
+        """Segundos restantes do timer com esse nome (None se não existe)."""
+        entry = self.find(nome)
+        if entry is None:
+            return None
+        return max(0, int(round(entry["deadline"] - time.monotonic())))
+
+    def cancel(self, nome: str) -> int:
+        """
+        Cancela o timer com esse nome. Devolve 0 se não existe.
+
+        Nome no singular cancela **um** timer de propósito: derrubar todos os timers da
+        receita porque a pessoa disse "cancela o do molho" seria o oposto do pedido.
+        """
+        entry = self.find(nome)
+        if entry is None:
+            return 0
+        with self._lock:
+            removido = self._timers.pop(int(entry["id"]), None)
+        if removido is None:
+            return 0
+        try:
+            removido["timer"].cancel()
+        except Exception:
+            pass
+        logger.info("Timer #%s (%s) cancelado por nome.", entry["id"], entry.get("label"))
+        return 1
+
+    def labels(self) -> List[str]:
+        """Nomes dos timers ativos (para listar sem despejar ids)."""
+        with self._lock:
+            return [entry["label"] for entry in self._timers.values() if entry.get("label")]
 
     def cancel_all(self) -> int:
         with self._lock:
@@ -210,7 +358,8 @@ class TimerManager:
             now = time.monotonic()
             utc = datetime.now(timezone.utc)
             return [
-                {"id": item["id"], "label": item["reason"] or f"Timer #{item['id']}",
+                {"id": item["id"],
+                 "label": item.get("label") or item["reason"] or f"Timer #{item['id']}",
                  "ends_at": (utc + timedelta(seconds=max(0, item["deadline"] - now))).isoformat()}
                 for item in sorted(self._timers.values(), key=lambda t: t["deadline"])
             ]
@@ -227,7 +376,9 @@ class TimerManager:
         for entry in ativos:
             restante = max(1, int(round(entry["deadline"] - now)))
             tempo_txt = _format_duration_ptbr(restante)
-            if entry["reason"]:
+            if entry.get("label"):
+                descricoes.append(f"{tempo_txt} pro timer {entry['label']}")
+            elif entry["reason"]:
                 descricoes.append(f"{tempo_txt} pra {entry['reason']}")
             else:
                 descricoes.append(tempo_txt)
@@ -251,6 +402,22 @@ def parse_timer_local(
 
     mgr = manager or timer_manager
 
+    # Nomeado antes de geral: "cancela o timer do molho" não pode apagar o do bolo.
+    match_cancel_nome = _RE_TIMER_CANCEL_NAMED.search(mensagem)
+    if match_cancel_nome:
+        nome = match_cancel_nome.group("nome").strip()
+        if mgr.cancel(nome):
+            return f"Pronto, cancelei o timer {nome}."
+        return f"Não achei nenhum timer {nome} rodando."
+
+    match_falta_nome = _RE_TIMER_QUANTO_FALTA_NAMED.search(mensagem)
+    if match_falta_nome:
+        nome = match_falta_nome.group("nome").strip()
+        restante = mgr.remaining(nome)
+        if restante is None:
+            return f"Não achei nenhum timer {nome} rodando."
+        return f"Faltam {_format_duration_ptbr(restante)} pro timer {nome}."
+
     if _RE_TIMER_CANCEL.search(mensagem):
         qtd = mgr.cancel_all()
         if qtd == 0:
@@ -266,7 +433,12 @@ def parse_timer_local(
         extraido = _extract_duration_and_reason(mensagem)
         if extraido:
             segundos, motivo = extraido
-            _, resposta = mgr.schedule(segundos, motivo)
+            rotulo = _extract_timer_label(mensagem)
+            if rotulo:
+                # Nome e motivo ao mesmo tempo confundiriam a fala: o nome manda.
+                _, resposta = mgr.schedule(segundos, label=rotulo)
+            else:
+                _, resposta = mgr.schedule(segundos, motivo)
             return resposta
 
     return None

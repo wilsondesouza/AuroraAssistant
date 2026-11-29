@@ -32,16 +32,25 @@ from refatored.home_assistant import (
     executar_comando_ha,
 )
 from refatored.music import music_player, parse_music_local
+from refatored.audio_manager import handle_audio_command_local
 from refatored.local_intents import get_time_response, get_weather_response
 from refatored.speech_output import falar, falar_em_stream, play_confirmation, play_error
 from refatored.llm_client import llm_client
 from refatored.mobile_turns import current_turn
-from refatored.command_result import SpokenError
+from refatored.command_result import SilentOk, SpokenError
 from refatored.conversation_memory import (
     conversation_memory,
     is_dismissal_phrase,
     should_expect_followup,
 )
+from refatored.lists import parse_lists_local
+from refatored.reminders import parse_reminders_local
+from refatored.family_messages import parse_family_local
+from refatored.kitchen import parse_kitchen_local
+from refatored.conversions import parse_conversion_local
+from refatored.proactive import parse_proactive_local
+from refatored.insights import parse_insights_local
+from refatored.routines import parse_routines_local
 from refatored.memory_store import memory_store, handle_memory_command_local
 from refatored.web_search_client import web_search_client
 from refatored.skills import (
@@ -312,6 +321,63 @@ class IntentRouter:
         # ETAPA 1: VERIFICAÇÃO LOCAL DETERMINÍSTICA (FAST PATH)
         # ----------------------------------------------------
 
+        # 1.2a. Modo cozinha e conversões culinárias (F3.3). Vem primeiro porque os
+        # comandos de sessão são stateful ("próximo", "repete") e não podem ser
+        # capturados por parser genérico depois; fora de sessão, só casam com
+        # "vamos fazer <receita>" e com o formato de conversão.
+        resp_cozinha = parse_kitchen_local(mensagem)
+        if resp_cozinha:
+            logger.info("Intenção local detectada: MODO COZINHA")
+            falar(resp_cozinha)
+            conversation_memory.add_turn(mensagem, resp_cozinha)
+            return {
+                "intent": "kitchen",
+                "success": not isinstance(resp_cozinha, SpokenError),
+                "message": resp_cozinha,
+                "expect_followup": False,
+            }
+
+        resp_conversao = parse_conversion_local(mensagem)
+        if resp_conversao:
+            logger.info("Intenção local detectada: CONVERSÃO CULINÁRIA")
+            falar(resp_conversao)
+            conversation_memory.add_turn(mensagem, resp_conversao)
+            return {
+                "intent": "conversion",
+                "success": not isinstance(resp_conversao, SpokenError),
+                "message": resp_conversao,
+                "expect_followup": False,
+            }
+
+        # 1.2b. Avisos proativos (F4.1): listar, ligar/desligar e testar. Só casa com a
+        # palavra "aviso"/"alerta", então "desliga a luz da sala" continua sendo do HA.
+        resp_avisos = parse_proactive_local(mensagem)
+        if resp_avisos:
+            logger.info("Intenção local detectada: AVISOS PROATIVOS")
+            falar(resp_avisos)
+            conversation_memory.add_turn(mensagem, resp_avisos)
+            return {
+                "intent": "proactive",
+                "success": not isinstance(resp_avisos, SpokenError),
+                "message": resp_avisos,
+                "expect_followup": False,
+            }
+
+        # 1.2c. Insights da casa (F4.2): energia, tempo ligado, horário de abertura.
+        # Depois dos avisos porque "quanto tempo falta pro timer" não é histórico, e o
+        # parser só casa com energia/histórico explícito.
+        resp_insights = parse_insights_local(mensagem)
+        if resp_insights:
+            logger.info("Intenção local detectada: INSIGHTS DA CASA")
+            falar(resp_insights)
+            conversation_memory.add_turn(mensagem, resp_insights)
+            return {
+                "intent": "insights",
+                "success": not isinstance(resp_insights, SpokenError),
+                "message": resp_insights,
+                "expect_followup": False,
+            }
+
         # 1.1. Hora
         resp_hora = get_time_response(mensagem)
         if resp_hora:
@@ -340,6 +406,63 @@ class IntentRouter:
                 "expect_followup": False,
             }
 
+        # 1.2b. Conforto Sonoro: volume do sistema e Modo Noturno
+        resp_audio = handle_audio_command_local(mensagem)
+        # `is not None` (e não truthiness): "para" devolve SilentOk(""), que é uma
+        # resposta legítima e silenciosa — falar "parei" contrariaria o pedido.
+        if resp_audio is not None:
+            if isinstance(resp_audio, SilentOk):
+                logger.info("Intenção local detectada: PARAR DE FALAR (sem resposta falada)")
+                return {
+                    "intent": "audio_control",
+                    "success": True,
+                    "message": "",
+                    "expect_followup": False,
+                }
+            logger.info("Intenção local detectada: ÁUDIO (volume/modo noturno)")
+            play_confirmation()
+            falar(resp_audio)
+            conversation_memory.add_turn(mensagem, resp_audio)
+            return {
+                "intent": "audio_control",
+                "success": not isinstance(resp_audio, SpokenError),
+                "message": resp_audio,
+                "expect_followup": False,
+            }
+
+        # 1.2d. Rotinas e cenas (F3.1). Vem ANTES dos lembretes porque
+        # "todo dia às sete roda a rotina bom dia" casaria com o parser de lembrete
+        # recorrente e viraria um recado em vez de um agendamento de rotina.
+        resp_rotina = parse_routines_local(mensagem)
+        if resp_rotina:
+            logger.info("Intenção local detectada: ROTINA")
+            falar(resp_rotina)
+            conversation_memory.add_turn(mensagem, resp_rotina)
+            return {
+                "intent": "routine",
+                "success": not isinstance(resp_rotina, SpokenError),
+                "message": resp_rotina,
+                "expect_followup": False,
+            }
+
+        # 1.2c. Lembretes persistentes (agenda com confirmação e escalonamento)
+        # Vem ANTES dos timers de propósito: "me lembra amanhã às oito" não pode
+        # virar um timer de duração zero, e "já dei" precisa resolver o lembrete
+        # pendente antes que qualquer outro parser olhe a frase.
+        resp_lembrete = parse_reminders_local(mensagem)
+        if resp_lembrete:
+            logger.info("Intenção local detectada: LEMBRETE")
+            play_confirmation()
+            falar(resp_lembrete)
+            conversation_memory.add_turn(mensagem, resp_lembrete)
+            return {
+                "intent": "reminder",
+                "success": not isinstance(resp_lembrete, SpokenError),
+                "message": resp_lembrete,
+                # A recusa por horário já passado termina em pergunta: abre a escuta.
+                "expect_followup": should_expect_followup(resp_lembrete),
+            }
+
         # 1.3. Timers e Lembretes Rápidos por Voz
         resp_timer = parse_timer_local(mensagem)
         if resp_timer:
@@ -354,6 +477,21 @@ class IntentRouter:
                 "expect_followup": False,
             }
 
+        # 1.4a. Recados e anúncios familiares (antes da memória: "tem recado pra mim"
+        # e "quais recados" também casariam com o parser de listagem da memória).
+        resp_recado = parse_family_local(mensagem)
+        if resp_recado:
+            logger.info("Intenção local detectada: RECADO/ANÚNCIO")
+            play_confirmation()
+            falar(resp_recado)
+            conversation_memory.add_turn(mensagem, resp_recado)
+            return {
+                "intent": "family_message",
+                "success": not isinstance(resp_recado, SpokenError),
+                "message": resp_recado,
+                "expect_followup": should_expect_followup(resp_recado),
+            }
+
         # 1.4. Memória da Casa / Família (Salvar, Listar ou Esquecer fatos no SQLite)
         resp_memoria = handle_memory_command_local(mensagem)
         if resp_memoria:
@@ -365,6 +503,20 @@ class IntentRouter:
                 "intent": "memory",
                 "success": True,
                 "message": resp_memoria,
+                "expect_followup": False,
+            }
+
+        # 1.4b. Listas Compartilhadas (compras e tarefas)
+        resp_listas = parse_lists_local(mensagem)
+        if resp_listas:
+            logger.info("Intenção local detectada: LISTAS")
+            play_confirmation()
+            falar(resp_listas)
+            conversation_memory.add_turn(mensagem, resp_listas)
+            return {
+                "intent": "lists",
+                "success": not isinstance(resp_listas, SpokenError),
+                "message": resp_listas,
                 "expect_followup": False,
             }
 

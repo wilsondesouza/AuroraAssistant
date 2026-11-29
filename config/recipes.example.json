@@ -1,0 +1,47 @@
+{
+  "_comentario": [
+    "Receitas do Modo Cozinha (F3.3). Copie para config/recipes.json.",
+    "O arquivo MANDA: é a fonte da verdade das receitas por voz.",
+    "Cada receita: name, ingredients (falados um a um) e steps (lidos um por vez).",
+    "Receita que não estiver aqui é procurada na Memória da Casa; se não achar,",
+    "a Aurora diz que não tem — ela não inventa ingrediente nem quantidade.",
+    "Porções (servings) é só informativo nesta versão: não há escalonamento."
+  ],
+  "recipes": {
+    "bolo-de-cenoura": {
+      "name": "Bolo de cenoura",
+      "servings": 8,
+      "ingredients": [
+        "3 cenouras médias",
+        "3 ovos",
+        "1 xícara de óleo",
+        "2 xícaras de açúcar",
+        "2 xícaras de farinha de trigo",
+        "1 colher de sopa de fermento"
+      ],
+      "steps": [
+        "Bata no liquidificador as cenouras, os ovos e o óleo.",
+        "Numa tigela, misture o açúcar e a farinha.",
+        "Junte a mistura do liquidificador e mexa bem.",
+        "Acrescente o fermento por último e mexa devagar.",
+        "Asse em forno preaquecido a cento e oitenta graus por quarenta minutos."
+      ]
+    },
+    "molho-de-tomate": {
+      "name": "Molho de tomate",
+      "servings": 4,
+      "ingredients": [
+        "1 quilo de tomate maduro",
+        "1 cebola",
+        "2 dentes de alho",
+        "Sal e azeite a gosto"
+      ],
+      "steps": [
+        "Refogue a cebola e o alho no azeite.",
+        "Junte o tomate picado e mexa.",
+        "Cozinhe em fogo baixo por vinte minutos, mexendo de vez em quando.",
+        "Acerte o sal e desligue."
+      ]
+    }
+  }
+}

@@ -55,7 +55,7 @@ LOCAL_TZ_NAME = (
 BUSY_TIMEOUT_MS = max(1000, int(os.getenv("AURORA_DB_BUSY_TIMEOUT_MS", "5000")))
 
 # Incremente ao adicionar um item em MIGRATIONS.
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _FALLBACK_OFFSET = timedelta(hours=-3)  # America/Sao_Paulo, sem horário de verão desde 2019
 
@@ -269,7 +269,15 @@ ALTER TABLE reminders ADD COLUMN assignee_article TEXT;
 ALTER TABLE reminders ADD COLUMN assignee_chat_id TEXT;
 """
 
-MIGRATIONS: List[str] = [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4]
+MIGRATION_5 = """
+-- F4.4 — identidade: quem criou, pelo chat do Telegram.
+--   owner_chat_id -> chat de quem pediu (NULL = item da casa, visível a todos).
+-- Diferente de `assignee_chat_id`: o dono **vê e conclui**, o destinatário **recebe**.
+-- Quem cria do próprio celular fica com os dois preenchidos ao mesmo tempo.
+ALTER TABLE reminders ADD COLUMN owner_chat_id TEXT;
+"""
+
+MIGRATIONS: List[str] = [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5]
 
 # Tabelas que o selftest confere (falha cedo se uma migração estiver incompleta).
 EXPECTED_TABLES = frozenset(

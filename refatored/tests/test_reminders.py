@@ -774,7 +774,7 @@ class PersonReminderTests(RemindersTestCase):
         _fala, ativos = self._criar_para("cria um lembrete para o Junior tomar creatina às 17h")
         reminder_id = ativos[0]["id"]
         resposta = reminders.handle_callback("999", f"rem:done:{reminder_id}", {})
-        self.assertIn("quem conclui é o chat dele", resposta)
+        self.assertIn("quem conclui é o chat", resposta)
         self.assertEqual(reminders.get(reminder_id)["status"], "pending")
         self.assertIn("resolvido", reminders.handle_callback("555", f"rem:done:{reminder_id}", {}))
 
@@ -1034,7 +1034,9 @@ class TelegramTests(RemindersTestCase):
         with patch.object(reminders.storage, "now_local", return_value=agora_fixo()):
             resposta = reminders._cmd_lembrete("42", "amanhã às 15 dentista", {})
         self.assertIn("Lembrete criado", resposta)
-        self.assertEqual(reminders.active()[0]["title"], "dentista")
+        # Criado pelo chat 42 → privado do chat 42 (não aparece na voz da casa).
+        self.assertEqual(reminders.active(owner="42")[0]["title"], "dentista")
+        self.assertEqual(reminders.active(), [])
 
     def test_listar_pelo_comando(self):
         self._criar("dar o remédio")

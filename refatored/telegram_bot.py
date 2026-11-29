@@ -31,6 +31,7 @@ except ImportError:  # pragma: no cover - ambiente sem requests
     requests = None
 
 from refatored.config import sanitize_for_log
+from refatored import identity
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,7 @@ Handler = Callable[[str, str, Dict[str, Any]], Optional[str]]
 
 _command_handlers: Dict[str, Handler] = {}
 _text_handler: Optional[Handler] = None
+_audio_handler: Optional[Handler] = None
 _callback_handler: Optional[Handler] = None
 _action_handlers: Dict[str, Handler] = {}
 _maintenance_hooks: List[Callable[[], None]] = []
@@ -361,6 +363,50 @@ def send_voice(
     return _api_multipart(metodo, campos, f"aurora{extensao}", audio, mime) is not None
 
 
+def download_file(file_id: str, max_bytes: float = 20 * 1024 * 1024) -> Optional[bytes]:
+    """
+    Baixa um arquivo da Bot API (`getFile` + download do `file_path`).
+
+    É o caminho dos áudios que chegam pelo chat (F4.4). Limite de 20 MB porque é o teto
+    da própria API para download por bot; acima disso nem tentamos.
+    """
+    if not TELEGRAM_ENABLED or not BOT_TOKEN or not file_id:
+        return None
+    if not is_allowed_any():  # pragma: no cover - defensivo, o update já passou pela allowlist
+        return None
+
+    dados = _api("getFile", {"file_id": str(file_id)}, timeout=20)
+    if not dados or not dados.get("file_path"):
+        logger.warning("getFile não devolveu caminho para o arquivo pedido.")
+        return None
+
+    tamanho = dados.get("file_size")
+    if isinstance(tamanho, int) and tamanho > max_bytes:
+        logger.warning("Arquivo do Telegram grande demais (%d bytes); ignorado.", tamanho)
+        return None
+
+    sessao = _get_session()
+    if sessao is None:
+        return None
+
+    url = f"{API_BASE}/file/bot{BOT_TOKEN}/{dados['file_path']}"
+    try:
+        resposta = sessao.get(url, timeout=60)
+    except Exception as exc:
+        logger.warning("Download do arquivo falhou (%s).", _sanitize_error(exc))
+        return None
+
+    if resposta.status_code != 200 or not resposta.content:
+        logger.warning("Download do arquivo recusado (HTTP %s).", resposta.status_code)
+        return None
+    return resposta.content
+
+
+def is_allowed_any() -> bool:
+    """Existe pelo menos um chat autorizado? (usado por rotinas internas de download)"""
+    return bool(ALLOWED_CHAT_IDS)
+
+
 def answer_callback(callback_id: str, text: str = "") -> bool:
     """Fecha o "carregando" do botão inline (senão o app do usuário gira por 60s)."""
     if not callback_id:
@@ -392,6 +438,17 @@ def register_text_handler(handler: Optional[Handler]) -> None:
     """Handler para texto livre (ex.: "adiciona leite" direto do mercado)."""
     global _text_handler
     _text_handler = handler
+
+
+def register_audio_handler(handler: Optional[Handler]) -> None:
+    """
+    Handler para áudio/voz recebidos no chat (F4.4).
+
+    Recebe `(chat_id, mensagem_dict, contexto)`; o download e a transcrição são
+    responsabilidade de quem registra, para o transporte continuar burro.
+    """
+    global _audio_handler
+    _audio_handler = handler
 
 
 def register_callback_handler(handler: Optional[Handler]) -> None:
@@ -489,12 +546,29 @@ def _process_message(mensagem: Dict[str, Any]) -> None:
 
     texto = mensagem.get("text")
     if not isinstance(texto, str) or not texto.strip():
-        logger.debug("Update sem texto (chat %s); ignorado nesta fase.", _mask(chat_id))
+        midia = mensagem.get("voice") or mensagem.get("audio")
+        if isinstance(midia, dict) and _audio_handler is not None:
+            contexto_audio = {"update": mensagem, "chat_id": chat_id, "media": midia}
+            try:
+                with identity.chat_context(chat_id):
+                    _audio_handler(str(chat_id), mensagem, contexto_audio)
+            except Exception:
+                logger.exception("Erro no handler de áudio (chat %s).", _mask(chat_id))
+                _reply(chat_id, "Não consegui ouvir esse áudio. Tenta de novo?")
+            return
+        logger.debug("Update sem texto nem áudio (chat %s); ignorado.", _mask(chat_id))
         return
 
     comando = _extract_command(texto)
     contexto = {"update": mensagem, "chat_id": chat_id, "text": texto}
 
+    # Identidade do turno (F4.4): daqui para baixo qualquer módulo sabe de quem é o
+    # chat — é o que dá dono a lembretes, timers e memórias criados pelo celular.
+    with identity.chat_context(chat_id):
+        _dispatch_text(chat_id, texto, comando, contexto)
+
+
+def _dispatch_text(chat_id: Any, texto: str, comando, contexto: Dict[str, Any]) -> None:
     if comando:
         nome, argumentos = comando
         handler = _command_handlers.get(nome)
@@ -536,7 +610,8 @@ def _process_callback(consulta: Dict[str, Any]) -> None:
 
     contexto = {"update": consulta, "chat_id": chat_id, "message_id": mensagem.get("message_id")}
     try:
-        resposta = handler(str(chat_id), dados, contexto)
+        with identity.chat_context(chat_id):
+            resposta = handler(str(chat_id), dados, contexto)
     except Exception:
         logger.exception("Erro no callback '%s' (chat %s).", str(dados)[:40], _mask(chat_id))
         resposta = None

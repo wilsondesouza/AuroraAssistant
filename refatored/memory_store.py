@@ -176,10 +176,16 @@ class MemoryStore:
                         content_norm TEXT NOT NULL,
                         category TEXT NOT NULL DEFAULT 'geral',
                         created_at TEXT NOT NULL,
-                        embedding_json TEXT
+                        embedding_json TEXT,
+                        owner_chat_id TEXT
                     );
                     """
                 )
+                # Bancos criados antes da F4.4 não têm a coluna do dono.
+                colunas = {linha[1] for linha in conn.execute("PRAGMA table_info(memories)")}
+                if "owner_chat_id" not in colunas:
+                    conn.execute("ALTER TABLE memories ADD COLUMN owner_chat_id TEXT")
+                    logger.info("Memória da casa migrada: coluna owner_chat_id criada.")
                 try:
                     conn.execute(
                         """
@@ -195,6 +201,20 @@ class MemoryStore:
                 self._initialized = True
             finally:
                 conn.close()
+
+    @staticmethod
+    def _filtro_dono(owner: Optional[str]) -> tuple:
+        """
+        Cláusula SQL do escopo de visibilidade.
+
+        Item sem dono é da casa e aparece para todos. Item com dono só aparece para ele
+        — inclusive na busca que alimenta a LLM: privacidade que vale só na listagem e
+        não no RAG é privacidade de fachada.
+        """
+        dono = str(owner or "").strip()
+        if dono:
+            return " AND (owner_chat_id IS NULL OR owner_chat_id = '' OR owner_chat_id = ?)", [dono]
+        return " AND (owner_chat_id IS NULL OR owner_chat_id = '')", []
 
     def _should_use_embeddings(self) -> bool:
         use_emb_env = os.getenv("MEMORY_USE_EMBEDDINGS")
@@ -246,7 +266,8 @@ class MemoryStore:
             logger.debug("Falha ao consultar embedding Gemini (usando busca local SQLite): %s", e)
         return None
 
-    def add_memory(self, content: str, category: str = "geral") -> int:
+    def add_memory(self, content: str, category: str = "geral",
+                   owner_chat_id: Optional[str] = None) -> int:
         """Salva um fato/lembrete permanente na Memória da Casa e retorna o ID."""
         texto = (content or "").strip().rstrip(".")
         if not texto:
@@ -270,12 +291,14 @@ class MemoryStore:
         with self._lock:
             conn = self._get_connection()
             try:
+                dono = str(owner_chat_id or "").strip() or None
                 cur = conn.execute(
                     """
-                    INSERT INTO memories (content, content_norm, category, created_at, embedding_json)
-                    VALUES (?, ?, ?, ?, ?)
+                    INSERT INTO memories
+                        (content, content_norm, category, created_at, embedding_json, owner_chat_id)
+                    VALUES (?, ?, ?, ?, ?, ?)
                     """,
-                    (texto, texto_norm, cat, created_at, emb_json),
+                    (texto, texto_norm, cat, created_at, emb_json, dono),
                 )
                 row_id = int(cur.lastrowid)
                 if self._fts_available:
@@ -302,23 +325,33 @@ class MemoryStore:
             finally:
                 conn.close()
 
-    def list_memories(self, limit: int = 10) -> List[Dict[str, Any]]:
-        """Lista as memórias mais recentes salvas na casa."""
+    def list_memories(self, limit: int = 10,
+                      owner_chat_id: Optional[str] = None) -> List[Dict[str, Any]]:
+        """
+        Lista as memórias mais recentes **visíveis para quem pergunta**.
+
+        Sem dono informado (voz da casa), só as memórias da casa aparecem: uma memória
+        salva no chat de alguém não é assunto de sala.
+        """
         if not os.path.exists(self._db_path):
             return []
         self._ensure_schema()
+        where, parametros = self._filtro_dono(owner_chat_id)
         with self._lock:
             conn = self._get_connection()
             try:
                 rows = conn.execute(
-                    "SELECT id, content, category, created_at FROM memories ORDER BY id DESC LIMIT ?",
-                    (max(1, limit),),
+                    "SELECT id, content, category, created_at FROM memories WHERE 1=1"
+                    + where
+                    + " ORDER BY id DESC LIMIT ?",
+                    (*parametros, max(1, limit)),
                 ).fetchall()
                 return [dict(r) for r in rows]
             finally:
                 conn.close()
 
-    def delete_matching_detailed(self, query: str) -> List[str]:
+    def delete_matching_detailed(self, query: str,
+                                 owner_chat_id: Optional[str] = None) -> List[str]:
         """
         Remove as memórias que contenham **todos** os termos e devolve o texto delas.
 
@@ -333,10 +366,14 @@ class MemoryStore:
             return []
 
         self._ensure_schema()
+        where, parametros = self._filtro_dono(owner_chat_id)
         with self._lock:
             conn = self._get_connection()
             try:
-                rows = conn.execute("SELECT id, content, content_norm FROM memories").fetchall()
+                rows = conn.execute(
+                    "SELECT id, content, content_norm FROM memories WHERE 1=1" + where,
+                    parametros,
+                ).fetchall()
                 alvos = [
                     r for r in rows if all(kw in r["content_norm"] for kw in keywords)
                 ]
@@ -357,14 +394,18 @@ class MemoryStore:
             finally:
                 conn.close()
 
-    def delete_matching(self, query: str) -> int:
+    def delete_matching(self, query: str, owner_chat_id: Optional[str] = None) -> int:
         """Remove memórias que correspondam aos termos informados pelo usuário."""
-        return len(self.delete_matching_detailed(query))
+        return len(self.delete_matching_detailed(query, owner_chat_id=owner_chat_id))
 
-    def search(self, query: str, top_k: Optional[int] = None) -> List[str]:
+    def search(self, query: str, top_k: Optional[int] = None,
+               owner_chat_id: Optional[str] = None) -> List[str]:
         """
         Busca híbrida (FTS5 + sobreposição lexical + similaridade semântica opcional).
         Se o banco estiver vazio, retorna [] em < 0.1ms sem chamadas externas.
+
+        `owner_chat_id` limita a memória privada de outra pessoa: o que a LLM recebe no
+        contexto é exatamente o que quem perguntou poderia ver.
         """
         if not query or not query.strip():
             return []
@@ -396,8 +437,11 @@ class MemoryStore:
                     except sqlite3.OperationalError:
                         pass
 
+                where, parametros = self._filtro_dono(owner_chat_id)
                 all_rows = conn.execute(
-                    "SELECT id, content, content_norm, embedding_json FROM memories ORDER BY id DESC LIMIT 500"
+                    "SELECT id, content, content_norm, embedding_json FROM memories"
+                    " WHERE 1=1" + where + " ORDER BY id DESC LIMIT 500",
+                    parametros,
                 ).fetchall()
             finally:
                 conn.close()
@@ -518,9 +562,20 @@ def _juntar_falas(itens: List[str]) -> str:
     return ", ".join(itens[:-1]) + " e " + itens[-1]
 
 
+def _dono_do_turno() -> Optional[str]:
+    """Chat do Telegram que originou o turno (None na voz da casa)."""
+    try:
+        from refatored import identity
+
+        return identity.current_chat()
+    except Exception:  # pragma: no cover
+        return None
+
+
 def handle_memory_command_local(
     mensagem: str,
     store: Optional[MemoryStore] = None,
+    owner_chat_id: Optional[str] = None,
 ) -> Optional[str]:
     """
     Trata comandos explícitos de voz para salvar, listar ou apagar memórias da casa
@@ -530,6 +585,7 @@ def handle_memory_command_local(
         return None
 
     target_store = store or memory_store
+    dono = owner_chat_id if owner_chat_id is not None else _dono_do_turno()
     texto = mensagem.strip()
 
     # 1. Salvar fato na memória (apenas afirmações/pedidos, nunca perguntas com '?')
@@ -538,7 +594,7 @@ def handle_memory_command_local(
         if m_save:
             fato = m_save.group(1).strip().rstrip(".!")
             if len(fato) >= 3:
-                target_store.add_memory(fato)
+                target_store.add_memory(fato, owner_chat_id=dono)
                 return f"Pode deixar, já guardei na memória: {fato}."
 
     # 2. Esquecer / apagar memória (um ou vários alvos na mesma frase)
@@ -549,11 +605,13 @@ def handle_memory_command_local(
 
         # Primeiro a frase inteira: se ela casa com algo, era um fato só com "e" no meio
         # ("o bolo é de chocolate e morango"). Só então tentamos separar os alvos.
-        removidos = target_store.delete_matching_detailed(termo) if termo else []
+        removidos = (
+            target_store.delete_matching_detailed(termo, owner_chat_id=dono) if termo else []
+        )
         if not removidos and len(alvos) > 1:
             falhas: List[str] = []
             for alvo in alvos:
-                achados = target_store.delete_matching_detailed(alvo)
+                achados = target_store.delete_matching_detailed(alvo, owner_chat_id=dono)
                 if achados:
                     removidos.extend(achados)
                 else:
@@ -564,7 +622,7 @@ def handle_memory_command_local(
 
     # 3. Listar memórias salvas
     if _RE_MEMORY_LIST.search(texto):
-        itens = target_store.list_memories(limit=5)
+        itens = target_store.list_memories(limit=5, owner_chat_id=dono)
         if not itens:
             return "Por enquanto eu ainda não tenho nenhuma informação guardada na memória da casa."
         resumo = "; ".join(item["content"] for item in itens)

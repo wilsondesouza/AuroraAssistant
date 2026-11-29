@@ -57,6 +57,24 @@ def set_enabled(chat_id: Any, ligado: bool) -> bool:
     return storage.set_setting(_chave(chat_id), "on" if ligado else "off")
 
 
+def preferencia(chat_id: Any) -> Optional[bool]:
+    """
+    A escolha salva do chat: True (`/voz on`), False (`/voz off`) ou None (nunca disse).
+
+    O `None` existe pela F4.4: quando ninguém escolheu nada, quem chega por áudio
+    merece resposta em áudio — sem confundir com um `/voz off` consciente.
+    """
+    valor = storage.get_setting(_chave(chat_id), None)
+    if valor is None:
+        return None
+    return str(valor).strip().lower() in ("on", "1", "true", "ligado", "sim")
+
+
+def pediu_texto(texto: str) -> bool:
+    """A própria frase pede resposta escrita? ("manda só por texto")"""
+    return bool(_RE_PEDIDO_SO_TEXTO.search(texto or ""))
+
+
 def wants_audio(chat_id: Any, texto: str) -> bool:
     """
     Decide se esta resposta deve ir em áudio.
@@ -65,7 +83,7 @@ def wants_audio(chat_id: Any, texto: str) -> bool:
     áudio" liga mesmo com `/voz off`, e "só por texto" cala mesmo com `/voz on`.
     """
     frase = texto or ""
-    if _RE_PEDIDO_SO_TEXTO.search(frase):
+    if pediu_texto(frase):
         return False
     if _RE_PEDIDO_AUDIO.search(frase):
         return True

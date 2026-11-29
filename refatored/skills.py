@@ -221,6 +221,58 @@ def _default_timer_alert(motivo: str, label: str = "") -> None:
         falar("Atenção! O tempo do seu timer acabou!")
 
 
+
+
+def _texto_alerta_timer(motivo: str, label: str) -> str:
+    if label:
+        return f"⏰ Terminou o timer {label}!"
+    if motivo:
+        return f"⏰ Já deu o tempo que você pediu pra {motivo}."
+    return "⏰ O tempo do seu timer acabou!"
+
+
+def _alertar_timer_no_chat(chat_id: str, motivo: str, label: str) -> bool:
+    """
+    Avisa o dono do timer no Telegram — em áudio se o chat estiver com `/voz on`.
+
+    Falha de áudio cai para texto; falha de Telegram vai para o log. O timer já
+    terminou, então nada aqui pode levantar exceção para a thread do `Timer`.
+    """
+    texto = _texto_alerta_timer(motivo, label)
+    try:
+        from refatored import telegram_voice
+
+        if telegram_voice.wants_audio(chat_id, texto) and telegram_voice.speak_reply(chat_id, texto):
+            return True
+    except Exception:
+        logger.debug("Áudio do timer indisponível; seguindo com texto.", exc_info=True)
+
+    try:
+        from refatored.notifier import notify
+
+        desfecho = notify(
+            texto,
+            telegram_text=texto,
+            channel="telegram",
+            priority="normal",
+            source="timer",
+            telegram_chats=[str(chat_id)],
+        )
+        return desfecho not in ("failed",)
+    except Exception:
+        logger.exception("Não consegui avisar o timer no chat %s.", chat_id)
+        return False
+
+
+def _dono_do_turno():
+    """Chat de quem está falando (None na voz da casa)."""
+    try:
+        from refatored import identity
+
+        return identity.current_chat()
+    except Exception:  # pragma: no cover
+        return None
+
 class TimerManager:
     """Controlador thread-safe de timers e lembretes rápidos em memória."""
 
@@ -230,10 +282,14 @@ class TimerManager:
         self._next_id = 1
         self._alert_callback = alert_callback or _default_timer_alert
 
-    def schedule(self, seconds: int, reason: str = "", label: str = "") -> tuple[int, str]:
+    def schedule(self, seconds: int, reason: str = "", label: str = "",
+                 owner_chat_id: Optional[str] = None) -> tuple[int, str]:
         """
         Agenda um timer. `label` é o nome curto falado ("do molho"); `reason` é o
         motivo livre ("tirar o bolo do forno"). Sem label, o motivo vira label.
+
+        `owner_chat_id` (F4.4): timer pedido por uma pessoa no Telegram nasce privado —
+        avisa só no chat dela e não aparece na lista de outra pessoa.
         """
         duracao = max(1, min(86400, int(seconds)))
         motivo_limpo = (reason or "").strip()
@@ -256,6 +312,7 @@ class TimerManager:
                 "deadline": deadline,
                 "duration": duracao,
                 "timer": timer_obj,
+                "owner_chat_id": str(owner_chat_id).strip() if owner_chat_id else _dono_do_turno(),
             }
             timer_obj.start()
 
@@ -273,14 +330,25 @@ class TimerManager:
 
     def _fire(self, timer_id: int) -> None:
         motivo = ""
+        dono = ""
         with self._lock:
             entry = self._timers.pop(timer_id, None)
             if entry is None:
                 return
             motivo = entry.get("reason", "")
             rotulo = entry.get("label", "")
+            dono = str(entry.get("owner_chat_id") or "").strip()
 
         logger.info(f"Disparando Timer #{timer_id} (label='{rotulo}', motivo='{motivo}')!")
+
+        if dono:
+            # Timer privado não toca no alto-falante da casa: o aviso vai para quem pediu.
+            try:
+                _alertar_timer_no_chat(dono, motivo, rotulo)
+            except Exception as e:
+                logger.error(f"Erro ao avisar o timer #{timer_id} no chat: {e}")
+            return
+
         try:
             self._alert_callback(motivo, rotulo)
         except Exception as e:
@@ -293,13 +361,23 @@ class TimerManager:
         limpo = normalize(texto)
         return re.sub(r"^(?:do|da|de|dos|das|pro|pra|para o|para a)\s+", "", limpo)
 
-    def find(self, nome: str) -> Optional[Dict[str, Any]]:
+    @staticmethod
+    def _visivel(entry: Dict[str, Any], owner: Optional[str]) -> bool:
+        """Timer sem dono é da casa; com dono, só o dono vê."""
+        dono = str(entry.get("owner_chat_id") or "").strip()
+        if not dono:
+            return True
+        alvo = str(owner or "").strip()
+        return bool(alvo) and alvo == dono
+
+    def find(self, nome: str, owner: Optional[str] = None,
+             ) -> Optional[Dict[str, Any]]:
         """Timer cujo label casa com o nome falado (contém, sem acento)."""
         alvo = self._normalizar_nome(nome)
         if not alvo:
             return None
         with self._lock:
-            ativos = list(self._timers.values())
+            ativos = [e for e in self._timers.values() if self._visivel(e, owner)]
         for entry in ativos:
             rotulo = entry.get("label") or ""
             if not rotulo:
@@ -308,21 +386,21 @@ class TimerManager:
                 return dict(entry)
         return None
 
-    def remaining(self, nome: str) -> Optional[int]:
+    def remaining(self, nome: str, owner: Optional[str] = None) -> Optional[int]:
         """Segundos restantes do timer com esse nome (None se não existe)."""
-        entry = self.find(nome)
+        entry = self.find(nome, owner=owner)
         if entry is None:
             return None
         return max(0, int(round(entry["deadline"] - time.monotonic())))
 
-    def cancel(self, nome: str) -> int:
+    def cancel(self, nome: str, owner: Optional[str] = None) -> int:
         """
         Cancela o timer com esse nome. Devolve 0 se não existe.
 
         Nome no singular cancela **um** timer de propósito: derrubar todos os timers da
         receita porque a pessoa disse "cancela o do molho" seria o oposto do pedido.
         """
-        entry = self.find(nome)
+        entry = self.find(nome, owner=owner)
         if entry is None:
             return 0
         with self._lock:
@@ -336,15 +414,20 @@ class TimerManager:
         logger.info("Timer #%s (%s) cancelado por nome.", entry["id"], entry.get("label"))
         return 1
 
-    def labels(self) -> List[str]:
-        """Nomes dos timers ativos (para listar sem despejar ids)."""
+    def labels(self, owner: Optional[str] = None) -> List[str]:
+        """Nomes dos timers visíveis (para listar sem despejar ids)."""
         with self._lock:
-            return [entry["label"] for entry in self._timers.values() if entry.get("label")]
+            return [
+                entry["label"]
+                for entry in self._timers.values()
+                if entry.get("label") and self._visivel(entry, owner)
+            ]
 
-    def cancel_all(self) -> int:
+    def cancel_all(self, owner: Optional[str] = None) -> int:
         with self._lock:
-            ativos = list(self._timers.values())
-            self._timers.clear()
+            ativos = [e for e in self._timers.values() if self._visivel(e, owner)]
+            for entry in ativos:
+                self._timers.pop(int(entry["id"]), None)
         for entry in ativos:
             try:
                 entry["timer"].cancel()
@@ -352,22 +435,23 @@ class TimerManager:
                 pass
         return len(ativos)
 
-    def snapshot(self) -> List[Dict[str, Any]]:
+    def snapshot(self, owner: Optional[str] = None) -> List[Dict[str, Any]]:
         """Traduz os prazos monotônicos do controlador vivo, sem reagendar alarmes."""
         with self._lock:
             now = time.monotonic()
             utc = datetime.now(timezone.utc)
+            visiveis = [t for t in self._timers.values() if self._visivel(t, owner)]
             return [
                 {"id": item["id"],
                  "label": item.get("label") or item["reason"] or f"Timer #{item['id']}",
                  "ends_at": (utc + timedelta(seconds=max(0, item["deadline"] - now))).isoformat()}
-                for item in sorted(self._timers.values(), key=lambda t: t["deadline"])
+                for item in sorted(visiveis, key=lambda t: t["deadline"])
             ]
 
-    def status_message(self) -> str:
+    def status_message(self, owner: Optional[str] = None) -> str:
         now = time.monotonic()
         with self._lock:
-            ativos = list(self._timers.values())
+            ativos = [e for e in self._timers.values() if self._visivel(e, owner)]
 
         if not ativos:
             return "Não tem nenhum timer rodando no momento."
@@ -401,25 +485,26 @@ def parse_timer_local(
         return None
 
     mgr = manager or timer_manager
+    escopo = _dono_do_turno()
 
     # Nomeado antes de geral: "cancela o timer do molho" não pode apagar o do bolo.
     match_cancel_nome = _RE_TIMER_CANCEL_NAMED.search(mensagem)
     if match_cancel_nome:
         nome = match_cancel_nome.group("nome").strip()
-        if mgr.cancel(nome):
+        if mgr.cancel(nome, owner=escopo):
             return f"Pronto, cancelei o timer {nome}."
         return f"Não achei nenhum timer {nome} rodando."
 
     match_falta_nome = _RE_TIMER_QUANTO_FALTA_NAMED.search(mensagem)
     if match_falta_nome:
         nome = match_falta_nome.group("nome").strip()
-        restante = mgr.remaining(nome)
+        restante = mgr.remaining(nome, owner=escopo)
         if restante is None:
             return f"Não achei nenhum timer {nome} rodando."
         return f"Faltam {_format_duration_ptbr(restante)} pro timer {nome}."
 
     if _RE_TIMER_CANCEL.search(mensagem):
-        qtd = mgr.cancel_all()
+        qtd = mgr.cancel_all(owner=escopo)
         if qtd == 0:
             return "Não havia nenhum timer ativo pra cancelar."
         if qtd == 1:
@@ -427,7 +512,7 @@ def parse_timer_local(
         return f"Pronto, cancelei os {qtd} timers ativos."
 
     if _RE_TIMER_STATUS.search(mensagem):
-        return mgr.status_message()
+        return mgr.status_message(owner=escopo)
 
     if _RE_TIMER_CREATE.search(mensagem):
         extraido = _extract_duration_and_reason(mensagem)
@@ -789,7 +874,9 @@ def execute_tool_call(
 
         elif tool_name == "buscar_memoria_casa":
             consulta = str(args.get("consulta", "")).strip()
-            achados = memory_store.search(consulta)
+            achados = memory_store.search(
+                consulta, owner_chat_id=_dono_do_turno()
+            )
             if not achados:
                 return "Nenhuma memória encontrada sobre esse assunto."
             return "Memórias encontradas: " + " | ".join(achados)

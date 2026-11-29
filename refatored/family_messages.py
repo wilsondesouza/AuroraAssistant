@@ -152,6 +152,24 @@ def load_members(path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
         return membros
 
 
+def member_by_chat(chat_id: Any) -> Optional[Dict[str, Any]]:
+    """
+    Morador dono de um chat do Telegram (F4.4).
+
+    É o mapa inverso de `telegram_chat_id`: o que permite a Aurora saber que quem
+    escreveu "cria um lembrete pra mim" é a Ana. Chat não cadastrado devolve None —
+    nunca inventamos uma pessoa.
+    """
+    alvo = str(chat_id or "").strip()
+    if not alvo:
+        return None
+
+    for membro in load_members().values():
+        if str(membro.get("telegram_chat_id") or "").strip() == alvo:
+            return membro
+    return None
+
+
 def resolve_member(termo: str, path: Optional[Path] = None) -> Optional[Dict[str, Any]]:
     """Traduz "joão", "joao" e apelidos para o morador configurado."""
     alvo = normalize(termo)
@@ -236,6 +254,7 @@ def create(
         return None
 
     quem = self_identity() if sender is None else {"name": display_name(sender) or DEFAULT_SENDER}
+
     canal = "voice"
     agora = storage.utc_now_iso()
 
@@ -557,7 +576,8 @@ def deliver_for_presence(entity_id: str, state: str = "home") -> Optional[str]:
 # ANÚNCIO (BROADCAST)
 # ==========================================
 
-def announce(text: str, sender: Optional[str] = None, channel: str = "auto") -> Union[str, SpokenError]:
+def announce(text: str, sender: Optional[str] = None, channel: str = "auto",
+             creator_name: Optional[str] = None) -> Union[str, SpokenError]:
     """
     Anúncio imediato para a casa: earcon de destaque + fala.
 
@@ -571,6 +591,21 @@ def announce(text: str, sender: Optional[str] = None, channel: str = "auto") -> 
 
     quem = self_identity() if sender is None else {"name": display_name(sender) or DEFAULT_SENDER}
 
+    # Quem anunciou: vem explícito (comando do Telegram) ou do turno atual. É o que faz
+    # o anúncio chegar nos celulares dizendo de quem foi a ideia.
+    autor = str(creator_name or "").strip()
+    if not autor:
+        try:
+            from refatored import identity
+
+            autor = identity.current_name()
+        except Exception:  # pragma: no cover
+            autor = ""
+    if not autor:
+        autor = str(quem.get("name") or "").strip()
+    if autor == DEFAULT_SENDER:
+        autor = ""
+
     try:
         from refatored.audio_manager import play_earcon
 
@@ -581,9 +616,17 @@ def announce(text: str, sender: Optional[str] = None, channel: str = "auto") -> 
     try:
         from refatored.notifier import notify
 
+        texto_telegram = f"📣 *Anúncio* — {corpo}"
+        if autor:
+            # O anúncio é broadcast: quem recebe precisa saber quem falou.
+            texto_telegram += f"\n_por {autor}_"
+            corpo_falado = f"{corpo}. Anúncio de {autor}."
+        else:
+            corpo_falado = corpo
+
         desfecho = notify(
-            corpo,
-            telegram_text=f"📣 *Anúncio* — {corpo}",
+            corpo_falado,
+            telegram_text=texto_telegram,
             channel=channel,
             priority="normal",
             source="family-announce",
@@ -592,7 +635,9 @@ def announce(text: str, sender: Optional[str] = None, channel: str = "auto") -> 
         logger.exception("Falha ao anunciar.")
         return SpokenError("Não consegui fazer o anúncio agora.")
 
-    logger.info("Anúncio de %s: '%s' (%s).", quem["name"], corpo[:60], desfecho)
+    logger.info(
+        "Anúncio de %s: '%s' (%s).", autor or quem["name"], corpo[:60], desfecho
+    )
     if desfecho in ("failed", "suppressed_night"):
         return SpokenError(
             "Não consegui falar o anúncio agora. Se for urgente, posso mandar no Telegram."
@@ -676,13 +721,34 @@ _RE_CANCEL_ALL = re.compile(
     re.IGNORECASE,
 )
 
+# Anúncio = falar para a casa inteira, sem guardar nada.
+# A lista de gatilhos cresceu na F4.4 porque só "anuncia" funcionava: quem pedia "cria um
+# aviso" ou "avisa que o jantar está pronto" caía na conversa livre.
+#
+# Cuidados que mantêm isso seguro:
+#   * "me avisa…" e "nos avisa…" NÃO entram: são pedido de lembrete, e o parser de
+#     lembretes vem antes de qualquer coisa.
+#   * "avisa o João que…" também não entra: nome de morador ali é recado, não anúncio.
+#   * "ativa/desliga o aviso da porta" é dos avisos proativos, que rodam antes.
+_RE_ANNOUNCE_RECEPTOR = (
+    r"(?:\s+(?:pra|para|pro|a|ao)\s+(?:casa|fam[íi]lia|todo\s+mundo|todos|geral|"
+    r"pessoal|galera))?"
+)
+
 _RE_ANNOUNCE = re.compile(
-    r"^\s*(?:aurora[,\s]+)?"
-    r"(?:anuncia(?:r)?|avisa(?:r)?\s+(?:todo\s+mundo|a\s+casa|geral|todos)|"
-    r"fala(?:r)?\s+(?:pra|para)\s+(?:todo\s+mundo|a\s+casa)|"
-    r"chama(?:r)?\s+(?:todo\s+mundo|a\s+casa)|"
-    r"faz(?:er)?\s+um\s+an[úu]ncio)\b"
-    r"\s*(?:que\s+|:)?\s*(?P<texto>.+)$",
+    r"^\s*(?:aurora[,\s]+)?(?:quero\s+|queria\s+|preciso\s+|gostaria\s+de\s+)?(?:"
+    r"anuncia(?:r|ndo)?|anuncie|"
+    r"manda(?:r)?\s+um\s+an[úu]ncio|faz(?:er)?\s+um\s+an[úu]ncio|"
+    r"manda(?:r)?\s+um\s+aviso|d[áa]\s+um\s+aviso|faz(?:er)?\s+um\s+aviso|"
+    r"cria(?:r)?\s+um\s+aviso|cria(?:r)?\s+um\s+an[úu]ncio|cria(?:r)?\s+um\s+comunicado|"
+    r"manda(?:r)?\s+(?:um\s+)?comunicado|faz(?:er)?\s+(?:um\s+)?comunicado|"
+    r"comunica(?:r|do)?|"
+    r"avisa(?:r)?\s+(?:que\b|:)|"
+    r"avisa(?:r)?\s+(?:todo\s+mundo|a\s+casa|geral|todos|a\s+fam[íi]lia|"
+    r"o\s+pessoal|a\s+galera)|"
+    r"chama(?:r)?\s+(?:todo\s+mundo|a\s+casa|o\s+pessoal)|"
+    r"fala(?:r)?\s+(?:pra|para)\s+(?:todo\s+mundo|a\s+casa)"
+    r")" + _RE_ANNOUNCE_RECEPTOR + r"\s*(?:que\s+|:)?\s*(?P<texto>.+)$",
     re.IGNORECASE,
 )
 
@@ -885,7 +951,18 @@ def _cmd_anuncia(chat_id: str, argumentos: str, _contexto: Dict[str, Any]) -> st
     texto = (argumentos or "").strip()
     if not texto:
         return "Manda assim: /anuncia o jantar está pronto"
-    resultado = announce(texto, sender=f"telegram:{chat_id}")
+    pessoa = None
+    try:
+        from refatored import identity
+
+        pessoa = identity.person_for_chat(chat_id)
+    except Exception:  # pragma: no cover
+        pessoa = None
+    resultado = announce(
+        texto,
+        sender=f"telegram:{chat_id}",
+        creator_name=(pessoa or {}).get("name"),
+    )
     if isinstance(resultado, SpokenError):
         return f"Não consegui anunciar: {resultado}"
     return "📣 Anúncio feito na casa."

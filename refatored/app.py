@@ -36,7 +36,7 @@ from refatored import (
     telegram_router,
     telegram_voice,
 )
-from refatored import telegram_assistant
+from refatored import telegram_assistant, telegram_audio
 from refatored.domus_bridge import TURN_LOCK, running_bridge, stop_mobile_intake
 from refatored.speech_input import speech_input
 from refatored.speech_output import play_confirmation, play_error, falar
@@ -82,6 +82,12 @@ def _register_telegram_commands() -> None:
     Tudo devolve texto simples: a tela do celular aceita formatação, mas markdown
     quebrado no Telegram é pior do que texto limpo.
     """
+    def _chat_do_turno():
+        """Chat de quem mandou o comando (None na voz/CLI) — escopo do `/status`."""
+        from refatored import identity
+
+        return identity.current_chat()
+
     def _linha_avisos() -> str:
         return proactive.status_line()
 
@@ -95,6 +101,8 @@ def _register_telegram_commands() -> None:
             "/rotinas — rotinas e cenas da casa\n"
             "/avisos — avisos proativos da casa (/avisos testar <regra>)\n"
             "/voz on|off — também responder em áudio por aqui\n"
+            "Áudio de voz: manda um recado falado que eu transcrevo e respondo "
+            "no mesmo formato.\n"
             "/insights <pergunta> — energia, tempo ligado, horário de abertura\n"
             "Modo cozinha por voz: \"vamos fazer bolo de cenoura\" e depois "
             "\"próximo\", \"repete\", \"ingredientes\", \"sair do modo cozinha\".\n"
@@ -117,7 +125,7 @@ def _register_telegram_commands() -> None:
             f"Ducking: {audio_manager.ducking_status()['backend']}",
             f"Agenda: {len(scheduler.snapshot())} job(s) pendente(s)",
             f"Lista de compras: {lists.count('compras')} item(ns)",
-            f"Lembretes: {reminders.count_active()} ativo(s)",
+            f"Lembretes: {reminders.count_active(owner=_chat_do_turno())} ativo(s)",
             f"Recados: {family_messages.count_pending()} pendente(s)",
             f"Rotinas: {routines.count()} ativa(s)",
             "Modo cozinha: "
@@ -167,6 +175,9 @@ def _register_telegram_commands() -> None:
     # confirmação de lembrete e recados respondem antes da conversa livre.
     telegram_assistant.register()
     telegram_router.install()
+
+    # Áudio recebido (F4.4): transcrição → mesmo roteador → resposta em áudio.
+    telegram_audio.install()
 
 
 def _install_signal_handlers():

@@ -454,28 +454,50 @@ _RE_ASSIGNEE = re.compile(
 )
 
 
-def find_assignee(texto: str) -> Optional[Dict[str, Any]]:
-    """
-    Procura um morador cadastrado logo depois de "para/pro/pra/do/da".
+# "pra mim" só vira destinatário quando quem fala está cadastrado: sem identidade (voz
+# da casa), "mim" não é ninguém e a frase segue como lembrete da casa.
+_PRONOMES_DE_QUEM_FALA = frozenset({"mim", "eu", "me", "mim mesmo"})
 
-    Tenta duas palavras antes de uma ("vó Chico" antes de "vó"). Devolve None quando
-    nenhum nome conhecido aparece — é o que mantém "para tomar remédio" intacto.
+
+def _candidatos_de_nome(texto: str):
     """
-    if not texto:
-        return None
+    Gera (membro, palavras_usadas) para cada nome reconhecido depois da preposição.
+
+    Tenta duas palavras antes de uma ("vó Chico" antes de "vó") e trata "pra mim"
+    como a pessoa do chat atual.
+    """
     try:
-        from refatored import family_messages
+        from refatored import family_messages, identity
     except Exception:  # pragma: no cover - família é opcional
-        return None
+        return
 
     for match in _RE_ASSIGNEE.finditer(texto):
         palavras = normalize(match.group("nome")).split()
         for tamanho in (2, 1):
             if len(palavras) < tamanho:
                 continue
-            membro = family_messages.resolve_member(" ".join(palavras[:tamanho]))
+            candidato = " ".join(palavras[:tamanho])
+            if candidato in _PRONOMES_DE_QUEM_FALA:
+                pessoa = identity.current_person()
+                if pessoa:
+                    yield pessoa, tamanho
+                continue
+            membro = family_messages.resolve_member(candidato)
             if membro:
-                return membro
+                yield membro, len(normalize(membro.get("name") or candidato).split())
+
+
+def find_assignee(texto: str) -> Optional[Dict[str, Any]]:
+    """
+    Morador cadastrado logo depois de "para/pro/pra/do/da" — ou "mim" com identidade.
+
+    Devolve None quando nenhum nome conhecido aparece: é o que mantém "para tomar
+    remédio" e "lembrete para amanhã" intactos.
+    """
+    if not texto:
+        return None
+    for membro, _tamanho in _candidatos_de_nome(texto):
+        return membro
     return None
 
 
@@ -492,19 +514,52 @@ def _split_assignee(texto: str) -> Tuple[str, Optional[Dict[str, Any]]]:
 
     alvo = normalize(membro["name"])
     for match in _RE_ASSIGNEE.finditer(texto):
-        candidato = normalize(match.group("nome"))
-        if not (candidato == alvo or candidato.startswith(alvo + " ")):
+        inicio = match.start("nome")
+        palavras_no_texto = texto[inicio:].split()
+        candidata = normalize(match.group("nome"))
+        # Quantas palavras saem da frase: as do nome do morador, ou só o pronome.
+        if candidata.split()[:1] and candidata.split()[0] in _PRONOMES_DE_QUEM_FALA:
+            tamanho = 1
+        elif candidata == alvo or candidata.startswith(alvo + " "):
+            tamanho = len(alvo.split())
+        else:
             continue
         # O grupo "nome" pode ter capturado uma palavra a mais ("Junior tomar"); o que
         # sai da frase são apenas as palavras do morador, senão o assunto do lembrete
         # perde o verbo ("tomar creatina" virava só "creatina").
-        inicio = match.start("nome")
-        palavras = texto[inicio:].split()
-        tamanho = len(alvo.split())
-        fim = inicio + len(" ".join(palavras[:tamanho]))
+        fim = inicio + len(" ".join(palavras_no_texto[:tamanho]))
         resto = (texto[: match.start()] + " " + texto[fim:]).strip()
         return re.sub(r"\s+", " ", resto), membro
     return texto, None
+
+
+def _pode_confirmar(chat_id: Any, lembrete: Dict[str, Any]) -> bool:
+    """
+    O chat pode concluir este lembrete?
+
+    Sim quando é o destinatário, o dono, ou quando o lembrete não tem dono nem
+    destinatário (item da casa — aí qualquer chat autorizado resolve).
+    """
+    alvo = str(chat_id or "").strip()
+    dono = _dono(lembrete)
+    destinatario = _assignee_chat(lembrete)
+    if not dono and not destinatario:
+        return True
+    return alvo in (dono, destinatario)
+
+
+def _dono_do_turno() -> Optional[str]:
+    """Chat do Telegram que originou este turno (None na voz da casa)."""
+    try:
+        from refatored import identity
+
+        return identity.current_chat()
+    except Exception:  # pragma: no cover
+        return None
+
+
+def _dono(lembrete: Dict[str, Any]) -> str:
+    return str(lembrete.get("owner_chat_id") or "").strip()
 
 
 def _assignee_article(lembrete: Dict[str, Any]) -> str:
@@ -522,6 +577,17 @@ def _assignee_label(lembrete: Dict[str, Any]) -> str:
 
 def _assignee_chat(lembrete: Dict[str, Any]) -> str:
     return str(lembrete.get("assignee_chat_id") or "").strip()
+
+
+def _destinos_telegram(lembrete: Dict[str, Any]) -> Optional[List[str]]:
+    """
+    Para onde o aviso vai quando o lembrete tem dono.
+
+    Preferência: o destinatário (quem tem que fazer). Sem destinatário, o dono.
+    Sem nenhum dos dois, None → a casa (todos os chats autorizados), como antes.
+    """
+    alvo = _assignee_chat(lembrete) or _dono(lembrete)
+    return [alvo] if alvo else None
 
 
 def _extract_title(texto: str, remove_trigger: bool) -> str:
@@ -603,16 +669,38 @@ def get(reminder_id: int) -> Optional[Dict[str, Any]]:
             conn.close()
 
 
-def active(limit: int = 50) -> List[Dict[str, Any]]:
-    """Lembretes vivos, do mais próximo para o mais distante."""
+def _escopo_lembretes(owner: Any) -> tuple:
+    """
+    Cláusula SQL do escopo de lembretes (F4.4).
+
+    `owner=None`/vazio é a casa: só o que não tem dono. Com chat: casa + os daquele chat.
+    Um lembrete criado no celular de alguém não aparece para outra pessoa nem para a voz.
+    """
+    dono = str(owner).strip() if owner is not None else ""
+    if dono:
+        return " AND (owner_chat_id IS NULL OR owner_chat_id = '' OR owner_chat_id = ?)", [dono]
+    return " AND (owner_chat_id IS NULL OR owner_chat_id = '')", []
+
+
+def active(limit: int = 50, owner: Any = None) -> List[Dict[str, Any]]:
+    """
+    Lembretes vivos, do mais próximo para o mais distante — **no escopo de quem olha**.
+
+    `owner=None` é o escopo da casa: só o que não tem dono. Um lembrete criado no chat
+    de alguém (`owner_chat_id`) não aparece aqui nem na voz, nem para outra pessoa.
+    `owner="<chat>"` devolve os da casa **mais** os daquele chat.
+    """
+    consulta = (
+        "SELECT * FROM reminders WHERE status IN ('pending','awaiting','snoozed')"
+    )
+    escopo, parametros = _escopo_lembretes(owner)
+    consulta += escopo + " ORDER BY trigger_at_utc LIMIT ?"
+    parametros.append(int(limit))
+
     conn = None
     try:
         conn = storage.connect()
-        linhas = conn.execute(
-            "SELECT * FROM reminders WHERE status IN ('pending','awaiting','snoozed')"
-            " ORDER BY trigger_at_utc LIMIT ?",
-            (int(limit),),
-        ).fetchall()
+        linhas = conn.execute(consulta, parametros).fetchall()
         return [dict(linha) for linha in linhas]
     except Exception as exc:
         logger.debug("Falha ao listar lembretes: %s", exc)
@@ -622,13 +710,46 @@ def active(limit: int = 50) -> List[Dict[str, Any]]:
             conn.close()
 
 
-def count_active() -> int:
+def all_active(limit: int = 200) -> List[Dict[str, Any]]:
+    """
+    Todos os lembretes vivos, sem escopo — diagnóstico, boot e contagem global.
+
+    Não use isto para responder a alguém: a fala do usuário passa por `active()`, que
+    respeita o dono.
+    """
     conn = None
     try:
         conn = storage.connect()
+        linhas = conn.execute(
+            "SELECT * FROM reminders WHERE status IN ('pending','awaiting','snoozed')"
+            " ORDER BY trigger_at_utc LIMIT ?",
+            (int(limit),),
+        ).fetchall()
+        return [dict(linha) for linha in linhas]
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Falha ao listar todos os lembretes: %s", exc)
+        return []
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def count_active(owner: Optional[str] = None) -> int:
+    """
+    Quantos lembretes ativos **essa pessoa enxerga**.
+
+    `owner=None` (voz da casa) conta só os da casa; com chat, conta casa + os daquele
+    chat — o mesmo escopo de `active()` e das listagens, para o `/status` não dizer 3
+    quando a pessoa vê 1.
+    """
+    conn = None
+    try:
+        conn = storage.connect()
+        where, parametros = _escopo_lembretes(owner)
         linha = conn.execute(
             "SELECT COUNT(*) AS total FROM reminders"
-            " WHERE status IN ('pending','awaiting','snoozed')"
+            " WHERE status IN ('pending','awaiting','snoozed')" + where,
+            parametros,
         ).fetchone()
         return int(linha["total"]) if linha else 0
     except Exception as exc:
@@ -671,9 +792,9 @@ _ORDINAIS = {
 }
 
 
-def by_position(posicao: int) -> Optional[Dict[str, Any]]:
+def by_position(posicao: int, owner: Any = None) -> Optional[Dict[str, Any]]:
     """Lembrete ativo na posição N da lista falada (1 = o mais próximo)."""
-    ativos = active()
+    ativos = active(owner=owner)
     if not ativos:
         return None
     if posicao == -1:
@@ -683,7 +804,8 @@ def by_position(posicao: int) -> Optional[Dict[str, Any]]:
     return None
 
 
-def recently_finished(termo: str, horas: int = 24) -> Optional[Dict[str, Any]]:
+def recently_finished(termo: str, horas: int = 24, owner: Any = None,
+                      ) -> Optional[Dict[str, Any]]:
     """
     Lembrete que **já saiu da lista de ativos** (concluído, cancelado ou perdido).
 
@@ -697,12 +819,14 @@ def recently_finished(termo: str, horas: int = 24) -> Optional[Dict[str, Any]]:
     conn = None
     try:
         conn = storage.connect()
-        linhas = conn.execute(
+        consulta = (
             "SELECT * FROM reminders WHERE status IN ('done','cancelled','missed')"
             " AND COALESCE(updated_at, created_at) >= ?"
-            " ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 50",
-            (desde,),
-        ).fetchall()
+        )
+        escopo, parametros = _escopo_lembretes(owner)
+        parametros.insert(0, desde)
+        consulta += escopo + " ORDER BY COALESCE(updated_at, created_at) DESC LIMIT 50"
+        linhas = conn.execute(consulta, parametros).fetchall()
     except Exception as exc:  # noqa: BLE001
         logger.debug("Falha ao buscar lembretes finalizados: %s", exc)
         return None
@@ -738,12 +862,12 @@ def _frase_do_estado(lembrete: Dict[str, Any]) -> str:
     return f"O lembrete de {titulo} ({quando}) passou sem confirmação; não está mais na lista."
 
 
-def by_title(termo: str) -> Optional[Dict[str, Any]]:
-    """Acha um lembrete ativo pelo assunto ("o do remédio")."""
+def by_title(termo: str, owner: Any = None) -> Optional[Dict[str, Any]]:
+    """Acha um lembrete ativo pelo assunto ("o do remédio"), no escopo de quem olha."""
     alvo = normalize(termo)
     if not alvo:
         return None
-    candidatos = active(limit=MAX_ACTIVE)
+    candidatos = active(limit=MAX_ACTIVE, owner=owner)
     for lembrete in candidatos:  # já vêm do mais próximo para o mais longe
         titulo = normalize(lembrete["title"])
         if alvo in titulo or titulo in alvo:
@@ -770,7 +894,7 @@ def _memory_hint(title: str) -> Optional[str]:
     try:
         from refatored.memory_store import memory_store
 
-        achados = memory_store.search(title, top_k=1)
+        achados = memory_store.search(title, top_k=1, owner_chat_id=_dono_do_turno())
     except Exception:
         return None
     if not achados:
@@ -788,6 +912,7 @@ def create(
     source: str = "voice",
     with_memory: bool = True,
     assignee: Optional[Dict[str, Any]] = None,
+    owner_chat_id: Optional[str] = None,
 ) -> Optional[int]:
     """
     Cria o lembrete e o job que o dispara. Devolve o id, ou None em falha de banco.
@@ -816,14 +941,18 @@ def create(
     # apontando para quem foi cadastrado no dia em que foi criado.
     membro = assignee if isinstance(assignee, dict) and assignee.get("slug") else None
 
+    # Dono = quem pediu. Vem explícito ou do contexto do turno (chat do Telegram);
+    # sem chat (voz da casa, CLI, rotina), o lembrete é da casa e visível a todos.
+    dono = str(owner_chat_id).strip() if owner_chat_id else _dono_do_turno()
+
     try:
         with storage.transaction() as conn:
             cursor = conn.execute(
                 "INSERT INTO reminders (title, trigger_at_utc, recurrence_rule, status,"
                 " requires_confirmation, retry_count, notify_telegram_on_miss,"
                 " created_at, updated_at, assignee_slug, assignee_name, assignee_article,"
-                " assignee_chat_id)"
-                " VALUES (?, ?, ?, 'pending', ?, 0, ?, ?, ?, ?, ?, ?, ?)",
+                " assignee_chat_id, owner_chat_id)"
+                " VALUES (?, ?, ?, 'pending', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     titulo,
                     quando_utc,
@@ -836,6 +965,7 @@ def create(
                     (membro or {}).get("name"),
                     (membro or {}).get("article"),
                     (membro or {}).get("telegram_chat_id") or None,
+                    dono or None,
                 ),
             )
             reminder_id = int(cursor.lastrowid)
@@ -1129,14 +1259,17 @@ def _handler_reminder(contexto: Dict[str, Any]) -> bool:
             return True
 
     fala = _speech_on_due(lembrete, payload)
+    # Lembrete com dono não fala na casa: quem criou no próprio celular não quer o
+    # assunto no alto-falante da sala. Vai só para o Telegram de quem deve receber.
+    dono = _dono(lembrete)
     desfecho = notify(
         fala,
         telegram_text=_telegram_due_text(lembrete, payload),
-        channel="auto",
+        channel="telegram" if dono else "auto",
         priority="normal",
         source=f"reminder:{reminder_id}",
         telegram_markup=_reminder_buttons(reminder_id),
-        telegram_chats=[_assignee_chat(lembrete)] if _assignee_chat(lembrete) else None,
+        telegram_chats=_destinos_telegram(lembrete),
     )
     logger.info("Lembrete #%s disparado (desfecho=%s).", reminder_id, desfecho)
 
@@ -1231,10 +1364,10 @@ def _handler_reminder_retry(contexto: Dict[str, Any]) -> bool:
     desfecho = notify(
         fala,
         telegram_text=f"🔔 Ainda esperando: *{lembrete['title']}*. Já deu?",
-        channel="auto",
+        channel="telegram" if _dono(lembrete) else "auto",
         priority="normal",
         source=f"reminder-retry:{reminder_id}",
-        telegram_chats=[_assignee_chat(lembrete)] if _assignee_chat(lembrete) else None,
+        telegram_chats=_destinos_telegram(lembrete),
     )
     logger.info("Reaviso %d do lembrete #%s (desfecho=%s).", attempt, reminder_id, desfecho)
     _update(
@@ -1260,7 +1393,7 @@ def _escalate(lembrete: Dict[str, Any]) -> None:
     from refatored import telegram_bot
 
     reminder_id = int(lembrete["id"])
-    dono_chat = _assignee_chat(lembrete)
+    dono_chat = _assignee_chat(lembrete) or _dono(lembrete)
     destinos = [dono_chat] if dono_chat else sorted(telegram_bot.ALLOWED_CHAT_IDS)
     enviado = False
     if lembrete["notify_telegram_on_miss"] and telegram_bot.TELEGRAM_ENABLED and destinos:
@@ -1429,9 +1562,10 @@ def speak_confirmation(pedido: Dict[str, Any], agora: Optional[datetime] = None)
     return frase
 
 
-def speak_list(lembretes: Optional[List[Dict[str, Any]]] = None) -> str:
+def speak_list(lembretes: Optional[List[Dict[str, Any]]] = None,
+               owner: Any = None) -> str:
     """Lista até MAX_SPOKEN lembretes ativos, com hora por extenso."""
-    itens = active() if lembretes is None else lembretes
+    itens = active(owner=owner) if lembretes is None else lembretes
     if not itens:
         return "Você não tem nenhum lembrete ativo agora."
 
@@ -1460,8 +1594,8 @@ def speak_list(lembretes: Optional[List[Dict[str, Any]]] = None) -> str:
     )
 
 
-def format_for_telegram() -> str:
-    itens = active()
+def format_for_telegram(owner: Any = None) -> str:
+    itens = active(owner=owner)
     if not itens:
         return "⏰ Nenhum lembrete ativo."
     linhas = [f"⏰ *Lembretes* ({len(itens)})"]
@@ -1613,12 +1747,16 @@ def parse_reminders_local(mensagem: str) -> Union[str, SpokenError, None]:
     if not texto:
         return None
 
+    # Escopo do que pode ser visto/cancelado: o chat do turno, ou a casa quando o
+    # turno veio da voz (None = só itens sem dono).
+    escopo = _dono_do_turno()
+
     resposta = _handle_awaiting_reply(texto)
     if resposta:
         return resposta
 
     if _RE_CANCEL_ALL.search(texto):
-        ativos = active()
+        ativos = active(owner=escopo)
         if not ativos:
             return "Não tem nenhum lembrete ativo pra cancelar."
         cancelados = sum(1 for lembrete in ativos if cancel(int(lembrete["id"])))
@@ -1629,11 +1767,11 @@ def parse_reminders_local(mensagem: str) -> Union[str, SpokenError, None]:
     match_ordinal = _RE_CANCEL_ORDINAL.search(texto)
     if match_ordinal:
         posicao = _ORDINAIS.get(normalize(match_ordinal.group("ordinal")))
-        escolhido = by_position(posicao) if posicao else None
+        escolhido = by_position(posicao, owner=escopo) if posicao else None
         if escolhido is not None:
             return cancel(int(escolhido["id"]))
         return SpokenError(
-            f"Não tenho um lembrete ativo nessa posição. Tenho {len(active())} ativo(s);"
+            f"Não tenho um lembrete ativo nessa posição. Tenho {len(active(owner=escopo))} ativo(s);"
             " diga o assunto ou 'primeiro'."
         )
 
@@ -1652,7 +1790,7 @@ def parse_reminders_local(mensagem: str) -> Union[str, SpokenError, None]:
         if posicao is None and alvo_norm.isdigit():
             posicao = int(alvo_norm)
         if posicao is not None:
-            por_posicao = by_position(posicao) if posicao != 0 else None
+            por_posicao = by_position(posicao, owner=escopo) if posicao != 0 else None
             if por_posicao is not None:
                 return cancel(int(por_posicao["id"]))
             if alvo_norm.isdigit():
@@ -1660,13 +1798,13 @@ def parse_reminders_local(mensagem: str) -> Union[str, SpokenError, None]:
                 if direto is not None and direto.get("status") in ("pending", "awaiting", "snoozed"):
                     return cancel(int(direto["id"]))
             return SpokenError(
-                f"Não tenho um lembrete ativo nessa posição. Tenho {len(active())} ativo(s);"
+                f"Não tenho um lembrete ativo nessa posição. Tenho {len(active(owner=escopo))} ativo(s);"
                 " diga o assunto ou 'primeiro'."
             )
 
-        lembrete = by_title(alvo)
+        lembrete = by_title(alvo, owner=escopo)
         if lembrete is None:
-            finalizado = recently_finished(alvo)
+            finalizado = recently_finished(alvo, owner=escopo)
             if finalizado is not None:
                 return _frase_do_estado(finalizado)
             return f"Não achei nenhum lembrete de {alvo}."
@@ -1674,10 +1812,10 @@ def parse_reminders_local(mensagem: str) -> Union[str, SpokenError, None]:
 
     if _RE_LIST.search(texto):
         if _RE_LIST_TODAY.search(texto):
-            return _speak_day(0)
+            return _speak_day(0, owner=escopo)
         if _RE_LIST_TOMORROW.search(texto):
-            return _speak_day(1)
-        return speak_list()
+            return _speak_day(1, owner=escopo)
+        return speak_list(owner=escopo)
 
     pedido = parse_reminder_request(texto)
     if pedido is None:
@@ -1698,7 +1836,8 @@ def parse_reminders_local(mensagem: str) -> Union[str, SpokenError, None]:
     return speak_confirmation(pedido)
 
 
-def spoken_agenda(delta_dias: int = 0, limit: Optional[int] = None) -> Optional[str]:
+def spoken_agenda(delta_dias: int = 0, limit: Optional[int] = None,
+                  owner: Any = None) -> Optional[str]:
     """
     Frase curta com os lembretes de um dia — None quando não há nenhum.
 
@@ -1708,7 +1847,7 @@ def spoken_agenda(delta_dias: int = 0, limit: Optional[int] = None) -> Optional[
     base = storage.now_local().date() + timedelta(days=delta_dias)
     do_dia = [
         lembrete
-        for lembrete in active()
+        for lembrete in active(owner=owner)
         if storage.to_local(lembrete["trigger_at_utc"]).date() == base
     ]
     if not do_dia:
@@ -1730,9 +1869,9 @@ def spoken_agenda(delta_dias: int = 0, limit: Optional[int] = None) -> Optional[
     return f"Você tem {contagem} lembretes {rotulo}: {_juntar(descricoes)}."
 
 
-def _speak_day(delta_dias: int) -> str:
+def _speak_day(delta_dias: int, owner: Any = None) -> str:
     """'O que eu tenho pra hoje' → só o que cai naquele dia."""
-    frase = spoken_agenda(delta_dias)
+    frase = spoken_agenda(delta_dias, owner=owner)
     if frase:
         return frase
     return f"Você não tem nenhum lembrete pra {'hoje' if delta_dias == 0 else 'amanhã'}."
@@ -1761,11 +1900,9 @@ def handle_callback(chat_id: str, data: str, _contexto: Dict[str, Any]) -> Optio
     # Botão de lembrete de outra pessoa: o botão abre para todos os chats autorizados
     # (a escalada manda para o dono, mas a mensagem original pode ter ido para a casa).
     lembrete = get(reminder_id)
-    dono = _assignee_chat(lembrete) if lembrete else ""
-    if dono and str(chat_id).strip() != dono:
+    if lembrete and not _pode_confirmar(chat_id, lembrete):
         return (
-            f"Esse lembrete é d{_assignee_article(lembrete)} "
-            f"{lembrete.get('assignee_name')}; quem conclui é o chat dele."
+            "Esse lembrete é de outra pessoa; quem conclui é o chat dela."
         )
 
     if acao == "done":
@@ -1789,10 +1926,9 @@ def confirm_from_text(chat_id: str, texto: str) -> Optional[str]:
     pendente = awaiting()
     if pendente is None:
         return None
-    dono = _assignee_chat(pendente)
-    if dono and str(chat_id).strip() != dono:
-        # Lembrete do Junior: quem responde é ele. Outro chat pode concluir pelo
-        # comando explícito (`/lembrete feito <id>`), mas não por um "já fiz" solto.
+    # Quem confirma: o destinatário (quem tinha que fazer) ou o dono (quem criou).
+    # Um "já fiz" solto de outro chat não pode mexer no lembrete dos outros.
+    if not (_pode_confirmar(chat_id, pendente)):
         logger.debug("Resposta ignorada: lembrete #%s é de outro chat.", pendente["id"])
         return None
     return _handle_awaiting_reply(texto)
@@ -1804,22 +1940,23 @@ def _cmd_lembrete(chat_id: str, argumentos: str, _contexto: Dict[str, Any]) -> s
     `/lembrete apagar 3` · `/lembrete amanhã às 15 dentista` (cria)
     """
     texto = (argumentos or "").strip()
+    escopo = str(chat_id or "").strip()
     if not texto:
-        return format_for_telegram()
+        return format_for_telegram(owner=escopo)
 
     partes = texto.split(None, 2)
     primeiro = normalize(partes[0])
     resto = texto.split(None, 1)[1] if len(partes) > 1 else ""
 
     if primeiro in ("feito", "ok", "resolve", "resolvido", "done"):
-        alvo = _resolve_target(resto)
+        alvo = _resolve_target(resto, owner=escopo)
         if alvo is None:
             return "Não achei esse lembrete. Manda /lembretes pra ver os ids."
         return confirm(int(alvo["id"])) or "Não achei esse lembrete."
 
     if primeiro in ("adiar", "adia", "depois", "snooze"):
         partes_adiar = resto.split(None, 1)
-        alvo = _resolve_target(partes_adiar[0] if partes_adiar else "")
+        alvo = _resolve_target(partes_adiar[0] if partes_adiar else "", owner=escopo)
         if alvo is None:
             return "Não achei esse lembrete. Manda /lembretes pra ver os ids."
         minutos = None
@@ -1828,7 +1965,7 @@ def _cmd_lembrete(chat_id: str, argumentos: str, _contexto: Dict[str, Any]) -> s
         return snooze(int(alvo["id"]), minutos) or "Não consegui adiar."
 
     if primeiro in ("apagar", "apaga", "cancelar", "cancela", "remover", "remove"):
-        alvo = _resolve_target(resto)
+        alvo = _resolve_target(resto, owner=escopo)
         if alvo is None:
             return "Não achei esse lembrete. Manda /lembretes pra ver os ids."
         return cancel(int(alvo["id"])) or "Não consegui cancelar."
@@ -1850,7 +1987,8 @@ def _cmd_lembrete(chat_id: str, argumentos: str, _contexto: Dict[str, Any]) -> s
         pedido["when"],
         pedido["recurrence"],
         source=f"telegram:{chat_id}",
-        assignee=pedido.get("assignee"),
+        assignee=pedido.get("assignee") or _remetente_como_assignee(chat_id),
+        owner_chat_id=escopo,
     ) is None:
         return "Não consegui guardar esse lembrete agora."
 
@@ -1859,20 +1997,51 @@ def _cmd_lembrete(chat_id: str, argumentos: str, _contexto: Dict[str, Any]) -> s
     return f"✅ Lembrete criado para {quando}{repeticao}: {pedido['title']}"
 
 
-def _resolve_target(texto: str) -> Optional[Dict[str, Any]]:
-    """Aceita id (`3`) ou assunto (`remédio`) como alvo de um comando do Telegram."""
+def _resolve_target(texto: str, owner: Any = None) -> Optional[Dict[str, Any]]:
+    """
+    Aceita id (`3`) ou assunto (`remédio`) como alvo de um comando do Telegram.
+
+    Id de lembrete de outra pessoa **não** é devolvido: o comando responde "não achei",
+    que é melhor do que confirmar que o id existe.
+    """
     limpo = (texto or "").strip()
     if not limpo:
         return None
     if limpo.isdigit():
         direto = get(int(limpo))
         if direto is not None:
-            return direto
-        return by_position(int(limpo))
+            if _visivel_para(direto, owner):
+                return direto
+            return None
+        return by_position(int(limpo), owner=owner)
     posicao = _ORDINAIS.get(normalize(limpo))
     if posicao is not None:
-        return by_position(posicao)
-    return by_title(limpo)
+        return by_position(posicao, owner=owner)
+    return by_title(limpo, owner=owner)
+
+
+def _remetente_como_assignee(chat_id: Any) -> Optional[Dict[str, Any]]:
+    """
+    Quem escreve no próprio chat é o destinatário do lembrete, mesmo sem dizer o nome.
+
+    Faz "/lembrete amanhã às 8 tomar remédio" enviado pela Ana virar lembrete da Ana.
+    """
+    try:
+        from refatored import identity
+
+        pessoa = identity.person_for_chat(chat_id)
+    except Exception:  # pragma: no cover
+        return None
+    return pessoa if pessoa and pessoa.get("slug") else None
+
+
+def _visivel_para(lembrete: Dict[str, Any], owner: Any) -> bool:
+    """Item sem dono é de todos; com dono, só o dono (ou o pedido da casa) vê."""
+    dono = _dono(lembrete)
+    if not dono:
+        return True
+    alvo = str(owner or "").strip()
+    return bool(alvo) and alvo == dono
 
 
 def register_telegram_commands() -> None:
@@ -1915,7 +2084,7 @@ def start() -> bool:
     register_handlers()
     register_telegram_commands()
 
-    pendentes = active()
+    pendentes = all_active()
     if pendentes:
         proximo = pendentes[0]
         logger.info(
@@ -1936,7 +2105,7 @@ register_handlers()
 
 def _selftest() -> int:
     ensure_reminders()
-    itens = active()
+    itens = all_active()
     print(f"lembretes ativos: {len(itens)}")
     for lembrete in itens:
         quando = storage.to_local(lembrete["trigger_at_utc"]).strftime("%d/%m %H:%M")

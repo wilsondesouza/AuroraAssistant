@@ -121,6 +121,16 @@ _RE_NUANCED_MEMORY_OR_CHAT = re.compile(
 )
 
 
+def _dono_do_turno():
+    """Chat de quem está falando (None na voz da casa) — escopo de memória e dados."""
+    try:
+        from refatored import identity
+
+        return identity.current_chat()
+    except Exception:  # pragma: no cover
+        return None
+
+
 def _may_require_tools(mensagem: str, has_recent_ha_context: bool = False) -> bool:
     if not mensagem:
         return False
@@ -741,7 +751,10 @@ class IntentRouter:
         logger.info("Executando fluxo de conversa com LLM...")
 
         # 1. Buscar fatos relevantes na Memória da Casa (SQLite FTS5 + Embeddings opcionais)
-        fatos_relevantes = memory_store.search(mensagem)
+        # Escopo do turno: num chat, só a memória da casa + a de quem escreveu.
+        fatos_relevantes = memory_store.search(
+            mensagem, owner_chat_id=_dono_do_turno()
+        )
         if fatos_relevantes:
             logger.info(f"Mini-RAG injetou {len(fatos_relevantes)} memória(s) da casa no contexto.")
 

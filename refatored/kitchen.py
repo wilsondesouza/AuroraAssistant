@@ -130,7 +130,9 @@ def _from_memory(termo: str) -> Optional[Dict[str, Any]]:
     try:
         from refatored.memory_store import memory_store
 
-        achados = memory_store.search(f"receita {termo}", top_k=3) or []
+        achados = memory_store.search(
+            f"receita {termo}", top_k=3, owner_chat_id=_dono_do_turno()
+        ) or []
     except Exception as exc:
         logger.debug("Memória da Casa indisponível para receitas: %s", exc)
         return None
@@ -363,6 +365,17 @@ def _abrir(termo: str) -> Union[str, SpokenError]:
     sessao = open_session(receita)
     return f"{sessao.overview_message()} {sessao.step_message()}"
 
+
+
+
+def _dono_do_turno():
+    """Chat de quem está falando (None na voz da casa)."""
+    try:
+        from refatored import identity
+
+        return identity.current_chat()
+    except Exception:  # pragma: no cover
+        return None
 
 def parse_kitchen_local(mensagem: str) -> Union[str, SpokenError, None]:
     """

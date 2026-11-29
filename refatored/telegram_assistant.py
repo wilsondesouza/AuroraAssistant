@@ -8,12 +8,62 @@ garantir que o turno do Telegram não saia pelo alto-falante da sala (quem escre
 longe de casa) e devolver a resposta como texto, com áudio opcional.
 """
 
+import contextlib
 import logging
+import threading
 from typing import Optional
 
 from refatored import telegram_bot, telegram_router, telegram_voice
 
 logger = logging.getLogger(__name__)
+
+# Áudio que chegou no chat pede áudio de volta mesmo com `/voz` nunca configurado.
+# Fica em thread-local porque o polling atende um chat por vez em cada thread.
+_local = threading.local()
+
+
+@contextlib.contextmanager
+def responder_em_audio(ligado: bool = True):
+    """Força a resposta em áudio enquanto durar o bloco (áudio → áudio)."""
+    anterior = getattr(_local, "forcar_audio", False)
+    _local.forcar_audio = bool(ligado)
+    try:
+        yield
+    finally:
+        _local.forcar_audio = anterior
+
+
+def _audio_forcado() -> bool:
+    return bool(getattr(_local, "forcar_audio", False))
+
+
+def entregar(chat_id: str, texto: str, pedido: str = "") -> None:
+    """
+    Entrega a resposta ao chat na forma que ele escolheu.
+
+    `pedido` é a fala original do usuário, não a resposta: é nela que ele diz "me manda
+    em áudio" ou "só por texto". Sem isso, o formato dependeria do texto da Aurora.
+
+    Texto é a garantia de entrega; áudio é o conforto. Se o áudio falhar (TTS fora,
+    arquivo grande, Telegram recusando), o texto sai — nunca os dois silêncios.
+    """
+    frase = (texto or "").strip()
+    if not frase:
+        return
+
+    fala = (pedido or "").strip() or frase
+    em_audio = telegram_voice.wants_audio(chat_id, fala)
+    if _audio_forcado() and not telegram_voice.pediu_texto(fala):
+        em_audio = True
+
+    if em_audio:
+        logger.info("Resposta em áudio (chat %s): %s", chat_id, frase[:500])
+        if telegram_voice.speak_reply(chat_id, frase):
+            return
+        logger.warning("Áudio não saiu; mandando a resposta em texto (chat %s).", chat_id)
+
+    if not telegram_bot.send_message(chat_id, frase):
+        logger.warning("Não consegui responder o chat %s.", chat_id)
 
 # Frases que só fazem sentido com o alto-falante não precisam de tratamento especial:
 # o roteador devolve o texto e a casa fica em silêncio (ver `intent_router.modo_texto`).
@@ -51,19 +101,7 @@ def answer(chat_id: str, texto: str) -> Optional[str]:
 
     # A resposta sai daqui, em vez de voltar como string, porque a forma de entrega
     # depende do canal: com áudio ligado o texto é só registro no log.
-    em_audio = telegram_voice.wants_audio(chat_id, frase)
-
-    if em_audio:
-        logger.info("Resposta em áudio (chat %s): %s", chat_id, resposta[:500])
-        if telegram_voice.speak_reply(chat_id, resposta):
-            return None
-        # Áudio fora do ar, TTS sem cota, arquivo grande: o usuário não pode ficar sem
-        # resposta, então cai para o texto — que já está no log de qualquer forma.
-        logger.warning("Áudio não saiu; mandando a resposta em texto (chat %s).", chat_id)
-
-    if not telegram_bot.send_message(chat_id, resposta):
-        logger.warning("Não consegui responder o chat %s.", chat_id)
-
+    entregar(chat_id, resposta, pedido=frase)
     return None
 
 

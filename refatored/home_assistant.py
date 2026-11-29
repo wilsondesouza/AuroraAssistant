@@ -764,7 +764,7 @@ FRASES_SUCESSO_LOTE = (
     "Todos os {n} comandos foram executados com sucesso.",
     "Feito: os {n} comandos foram executados.",
     "Pronto, executei os {n} comandos que você pediu.",
-    "Tá tudo feito — os {n} comandos foram executados.",
+    "Tá tudo feito — os {n} comandos foram.",
     "Beleza, os {n} comandos rodaram sem erro.",
 )
 

@@ -6,7 +6,7 @@ Regra da casa: **texto responde texto, áudio responde áudio**.
 O caminho é curto de propósito — o áudio não é uma segunda inteligência, é só uma
 entrada diferente:
 
-    voice/audio → download → transcrição → mesmo roteador do texto → entrega
+    voice/audio → download → ffmpeg (WAV 16 kHz mono) → transcrição → mesmo roteador
 
 Consequência prática: tudo que já funciona por texto ("põe leite na lista", "que horas
 são?", "cancela o timer do molho") funciona por áudio sem código novo, e o `/voz on|off`
@@ -16,18 +16,33 @@ continua mandando na forma da resposta:
 * `/voz off` → responde em texto;
 * sem preferência salva → espelha a entrada (áudio → áudio), que é o pedido desta fase.
 
-Dependências de sistema: `ffmpeg` (obrigatório para decodificar o `.oga`/Opus que o
-Telegram grava) e o pacote Python `SpeechRecognition`. Sem eles o recurso se anuncia
-indisponível em vez de fingir que ouviu.
+**Por que o ffmpeg aparece aqui, e não dentro do `speech_recognition`:** o Telegram grava
+a nota de voz em Ogg/Opus, e o `speech_recognition` só abre WAV, AIFF e FLAC — quando não
+reconhece o arquivo ele *assume que é FLAC* e chama o conversor de FLAC, o que num `.oga`
+resulta em:
+
+    ValueError: Audio file could not be read as PCM WAV, AIFF/AIFF-C, or Native FLAC
+
+Ou seja: ter ffmpeg instalado não ajudava em nada, porque ele nunca era chamado para Ogg.
+A conversão é feita aqui, explicitamente, com o erro do ffmpeg registrado e visível em
+`/audio`. Nenhuma dependência nova de Python: o STT continua sendo o da casa.
 """
 
 from __future__ import annotations
 
+import importlib
 import logging
+import math
 import os
 import shutil
+import struct
+import subprocess
 import tempfile
 import threading
+import time
+import wave
+from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -36,6 +51,12 @@ logger = logging.getLogger(__name__)
 # por escrito do que gastar transcrição e contexto à toa.
 MAX_DURACAO_SEGUNDOS = 120
 MAX_BYTES = 20 * 1024 * 1024  # teto de download da própria Bot API
+
+# Formato que o STT da casa consome bem (e que o `speech_recognition` sabe abrir).
+TAXA_WAV = 16000
+CONVERSAO_TIMEOUT = 90
+
+FFMPEG_BIN = (os.getenv("AURORA_FFMPEG") or "ffmpeg").strip()
 
 EXTENSOES_TELEGRAM = {
     "audio/ogg": ".oga",
@@ -48,16 +69,18 @@ EXTENSOES_TELEGRAM = {
     "audio/flac": ".flac",
 }
 
-_instalado = threading.local()
-
 MENSAGENS_ERRO = {
     "sem_recognizer": (
         "Recebi seu áudio, mas ainda não consigo ouvir: falta o pacote "
         "SpeechRecognition no servidor. Enquanto isso, me manda por escrito?"
     ),
     "sem_ffmpeg": (
-        "Recebi seu áudio, mas falta o ffmpeg aqui pra decodificar o formato do "
-        "Telegram. Me manda por escrito que eu resolvo do mesmo jeito."
+        "Recebi seu áudio, mas falta o ffmpeg aqui pra abrir o formato do Telegram "
+        "(`sudo apt install ffmpeg`). Me manda por escrito que eu resolvo do mesmo jeito."
+    ),
+    "formato": (
+        "Não consegui abrir esse áudio: o ffmpeg recusou o formato. "
+        "Manda `/audio` que eu mostro o diagnóstico e o motivo exato."
     ),
     "download": "Não consegui baixar esse áudio. Tenta mandar de novo?",
     "longo": (
@@ -68,27 +91,50 @@ MENSAGENS_ERRO = {
     "transcricao": "Não consegui transcrever o áudio agora. Me manda por escrito?",
 }
 
+# Último problema, para o `/audio` contar o que aconteceu de verdade.
+_ultimo_erro: Dict[str, Any] = {}
+_estado_lock = threading.Lock()
+
+_instalado = threading.local()
+
 
 def _chave(chat_id: Any) -> str:
     return str(chat_id).strip()
 
 
-# --------------------------------------------------------------------------- #
-# Transcrição
-# --------------------------------------------------------------------------- #
-def motor_disponivel() -> Dict[str, Any]:
-    """Diz o que existe no servidor, para o `/status` e para o log de boot."""
-    try:  # pragma: no cover - depende do ambiente
-        import importlib
+def _registrar_erro(codigo: str, detalhe: str = "") -> None:
+    with _estado_lock:
+        _ultimo_erro.clear()
+        _ultimo_erro.update({
+            "codigo": codigo,
+            "detalhe": (detalhe or "").strip()[:400],
+            "quando": datetime.now().strftime("%d/%m %H:%M:%S"),
+        })
 
-        importlib.import_module("speech_recognition")
-        tem_recognizer = True
-    except Exception:
-        tem_recognizer = False
-    return {
-        "recognizer": tem_recognizer,
-        "ffmpeg": shutil.which("ffmpeg") is not None,
-    }
+
+def _registrar_sucesso() -> None:
+    with _estado_lock:
+        _ultimo_erro.clear()
+
+
+def ultimo_erro() -> Dict[str, Any]:
+    """Cópia do último erro de áudio (vazio se o último áudio foi transcrito)."""
+    with _estado_lock:
+        return dict(_ultimo_erro)
+
+
+# --------------------------------------------------------------------------- #
+# ffmpeg
+# --------------------------------------------------------------------------- #
+def _ffmpeg() -> Optional[str]:
+    """Caminho do ffmpeg (PATH ou `AURORA_FFMPEG`), ou None se não existir."""
+    caminho = shutil.which(FFMPEG_BIN)
+    if caminho:
+        return caminho
+    candidato = Path(FFMPEG_BIN)
+    if candidato.is_file():
+        return str(candidato)
+    return None
 
 
 def _extensao(midia: Dict[str, Any]) -> str:
@@ -102,6 +148,96 @@ def _extensao(midia: Dict[str, Any]) -> str:
     return ".oga"  # voz do Telegram é Opus em contêiner Ogg
 
 
+def converter_para_wav(origem: str, destino: Optional[str] = None) -> Tuple[Optional[str], str]:
+    """
+    Converte qualquer áudio para WAV 16 kHz mono (PCM 16 bits).
+
+    Devolve `(caminho_wav, "")` ou `(None, motivo)` — o motivo vai para o log e para o
+    `/audio`, porque "não deu" sem o erro do ffmpeg não ajuda ninguém.
+    """
+    ff = _ffmpeg()
+    if ff is None:
+        return None, f"ffmpeg não encontrado (procurei '{FFMPEG_BIN}' no PATH)"
+
+    saida = destino or f"{origem}.wav"
+    comando = [
+        ff, "-hide_banner", "-nostdin", "-loglevel", "error", "-y",
+        "-i", origem,
+        "-vn",                       # sem capa/arte embutida
+        "-ac", "1",                  # mono
+        "-ar", str(TAXA_WAV),        # 16 kHz: o que o STT espera
+        "-acodec", "pcm_s16le",
+        "-f", "wav",
+        saida,
+    ]
+    try:
+        processo = subprocess.run(
+            comando, capture_output=True, text=True, timeout=CONVERSAO_TIMEOUT, check=False
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"ffmpeg passou de {CONVERSAO_TIMEOUT}s convertendo o áudio"
+    except OSError as exc:
+        return None, f"não consegui executar o ffmpeg: {exc}"
+
+    if processo.returncode != 0:
+        detalhe = _ultima_linha(processo.stderr or processo.stdout)
+        return None, detalhe or f"ffmpeg saiu com código {processo.returncode}"
+
+    arquivo = Path(saida)
+    if not arquivo.exists() or arquivo.stat().st_size <= 44:  # 44 = cabeçalho WAV vazio
+        return None, "o ffmpeg não gerou áudio (arquivo vazio)"
+    return saida, ""
+
+
+def _ultima_linha(texto: str) -> str:
+    linhas = [linha.strip() for linha in (texto or "").splitlines() if linha.strip()]
+    return linhas[-1][:300] if linhas else ""
+
+
+# --------------------------------------------------------------------------- #
+# Transcrição
+# --------------------------------------------------------------------------- #
+def _stt_disponivel() -> bool:
+    try:
+        importlib.import_module("speech_recognition")
+        return True
+    except Exception:
+        return False
+
+
+def motor_disponivel() -> Dict[str, Any]:
+    """Diz o que existe no servidor, para o `/status`, `/audio` e o log de boot."""
+    return {"recognizer": _stt_disponivel(), "ffmpeg": _ffmpeg() is not None}
+
+
+def _transcrever_wav(caminho_wav: str) -> Tuple[Optional[str], Optional[str]]:
+    """Transcreve um WAV já convertido, usando o **mesmo** STT da casa."""
+    try:
+        import speech_recognition as sr
+    except Exception:
+        return None, "sem_recognizer"
+
+    try:
+        from refatored.speech_input import speech_input
+
+        texto = speech_input.transcrever_arquivo(caminho_wav)
+    except sr.UnknownValueError:
+        return None, "vazio"
+    except sr.RequestError as exc:
+        logger.warning("Serviço de transcrição recusou o pedido: %s", exc)
+        _registrar_erro("transcricao", str(exc))
+        return None, "transcricao"
+    except Exception as exc:
+        logger.warning("Falha ao transcrever o áudio: %s", exc)
+        _registrar_erro("transcricao", str(exc))
+        return None, "transcricao"
+
+    limpo = " ".join(str(texto or "").split()).strip()
+    if not limpo:
+        return None, "vazio"
+    return limpo, None
+
+
 def transcrever(
     audio: bytes, extensao: str = ".oga", idioma: str = "pt-BR"
 ) -> Tuple[Optional[str], Optional[str]]:
@@ -112,48 +248,203 @@ def transcrever(
     ao usuário, e um áudio ilegível não pode derrubar o polling.
     """
     if not audio:
+        _registrar_erro("vazio", "nenhum byte recebido")
         return None, "vazio"
 
-    try:
-        import speech_recognition as sr
-    except Exception:
-        logger.info("SpeechRecognition ausente: áudio do Telegram continua sem transcrição.")
+    if not _stt_disponivel():
+        logger.info("SpeechRecognition ausente: áudio do Telegram fica sem transcrição.")
+        _registrar_erro("sem_recognizer", "pacote SpeechRecognition não instalado")
         return None, "sem_recognizer"
 
-    if extensao in (".oga", ".ogg", ".opus") and shutil.which("ffmpeg") is None:
-        logger.warning("ffmpeg ausente: não consigo abrir o Opus do Telegram.")
+    if _ffmpeg() is None:
+        logger.warning("ffmpeg ausente: não consigo abrir o Ogg/Opus do Telegram.")
+        _registrar_erro("sem_ffmpeg", "ffmpeg não está no PATH")
         return None, "sem_ffmpeg"
 
-    caminho = None
+    pasta = tempfile.mkdtemp(prefix="aurora-tg-audio-")
+    origem = os.path.join(pasta, f"entrada{extensao}")
     try:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=extensao) as arquivo:
+        with open(origem, "wb") as arquivo:
             arquivo.write(audio)
-            caminho = arquivo.name
 
-        reconhecedor = sr.Recognizer()
-        with sr.AudioFile(caminho) as fonte:
-            dados = reconhecedor.record(fonte)
-        texto = reconhecedor.recognize_google(dados, language=idioma)
-    except sr.UnknownValueError:
-        return None, "vazio"
-    except sr.RequestError as exc:
-        logger.warning("Serviço de transcrição recusou o pedido (%s).", exc)
-        return None, "transcricao"
-    except Exception as exc:
-        logger.warning("Falha ao transcrever áudio (%s).", exc)
-        return None, "transcricao"
+        inicio = time.monotonic()
+        caminho_wav, motivo = converter_para_wav(origem)
+        if caminho_wav is None:
+            logger.warning("ffmpeg não converteu o áudio (%s).", motivo)
+            _registrar_erro("formato", motivo)
+            return None, "formato"
+        logger.debug("Áudio convertido para WAV em %.0f ms.", (time.monotonic() - inicio) * 1000)
+
+        texto, erro = _transcrever_wav(caminho_wav)
+        if erro or not texto:
+            if erro == "vazio":
+                _registrar_erro("vazio", "o STT não entendeu nenhuma palavra")
+            return None, erro or "transcricao"
+
+        _registrar_sucesso()
+        return texto, None
     finally:
-        if caminho:
-            try:
-                os.unlink(caminho)
-            except OSError:
-                pass
+        shutil.rmtree(pasta, ignore_errors=True)
 
-    limpo = " ".join(str(texto or "").split()).strip()
-    if not limpo:
-        return None, "vazio"
-    logger.info("Áudio transcrito (%d bytes): %s", len(audio), limpo[:120])
-    return limpo, None
+
+# --------------------------------------------------------------------------- #
+# Diário do recurso (`/audio`)
+# --------------------------------------------------------------------------- #
+def _versao_ffmpeg(ff: str) -> str:
+    try:
+        saida = subprocess.run(
+            [ff, "-hide_banner", "-version"], capture_output=True, text=True, timeout=20
+        ).stdout
+    except Exception:
+        return "desconhecida"
+    primeira = (saida or "").strip().splitlines()
+    if not primeira:
+        return "desconhecida"
+    # "ffmpeg version n9.0.2 Copyright (c) …" → só a versão, o resto é ruído no balão.
+    return primeira[0].split(" Copyright")[0][:60]
+
+
+def _suporta(ff: str, tipo: str, alvo: str) -> bool:
+    """`tipo` é "decoders" ou "encoders"; `alvo` casa por substring (ex.: "opus")."""
+    try:
+        saida = subprocess.run(
+            [ff, "-hide_banner", f"-{tipo}"], capture_output=True, text=True, timeout=20
+        ).stdout
+    except Exception:
+        return False
+    # As linhas da lista têm o formato "  V..... opus   Opus (decoder)": o nome está no
+    # segundo campo. Casar por substring acharia "libopus" no lugar errado.
+    alvo = alvo.lower()
+    for linha in (saida or "").splitlines():
+        campos = linha.split()
+        if len(campos) >= 2 and campos[1].lower() == alvo:
+            return True
+    return False
+
+
+def _wav_de_teste(caminho: str, segundos: float = 0.4, taxa: int = 16000) -> None:
+    """Gera um WAV curto (senoide) para provar que o caminho de conversão funciona."""
+    total = int(taxa * segundos)
+    with wave.open(caminho, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(taxa)
+        quadros = bytearray()
+        for i in range(total):
+            amostra = int(12000 * math.sin(2 * math.pi * 440 * i / taxa))
+            quadros += struct.pack("<h", amostra)
+        wav.writeframes(bytes(quadros))
+
+
+def autoteste_conversao() -> Tuple[bool, str]:
+    """
+    Prova o caminho do Telegram sem depender de um áudio real:
+
+        senoide WAV → Ogg/Opus (como o Telegram grava) → WAV 16 kHz (o que o STT lê)
+    """
+    ff = _ffmpeg()
+    if ff is None:
+        return False, f"ffmpeg não encontrado (procurei '{FFMPEG_BIN}')"
+
+    pasta = tempfile.mkdtemp(prefix="aurora-audio-diag-")
+    try:
+        origem = os.path.join(pasta, "teste.wav")
+        ogg = os.path.join(pasta, "teste.oga")
+        _wav_de_teste(origem)
+
+        processo = subprocess.run(
+            [ff, "-hide_banner", "-nostdin", "-loglevel", "error", "-y", "-i", origem,
+             "-c:a", "libopus", "-b:a", "24k", "-f", "ogg", ogg],
+            capture_output=True, text=True, timeout=CONVERSAO_TIMEOUT, check=False,
+        )
+        if processo.returncode != 0 or not Path(ogg).exists():
+            detalhe = _ultima_linha(processo.stderr) or "ffmpeg sem codificador libopus"
+            return False, f"não consegui gerar o Ogg/Opus de teste: {detalhe}"
+
+        wav, motivo = converter_para_wav(ogg)
+        if wav is None:
+            return False, f"não consegui abrir o Ogg/Opus de teste: {motivo}"
+        return True, "conversão de teste ok"
+    except subprocess.TimeoutExpired:
+        return False, "o ffmpeg travou no teste de conversão"
+    except Exception as exc:  # pragma: no cover - defensivo
+        return False, f"teste de conversão falhou: {exc}"
+    finally:
+        shutil.rmtree(pasta, ignore_errors=True)
+
+
+def diagnostico() -> str:
+    """Texto do `/audio`: tudo o que decide se um áudio pode ser transcrito."""
+    ff = _ffmpeg()
+    linhas = ["🎧 *Áudio recebido — diagnóstico*"]
+
+    if ff:
+        linhas.append(f"ffmpeg: `{ff}`")
+        linhas.append(f"versão: {_versao_ffmpeg(ff)}")
+        opus_decode = _suporta(ff, "decoders", "opus")
+        linhas.append(
+            "opus (ler o .oga do Telegram): " + ("sim" if opus_decode else "*não*")
+        )
+        ok, detalhe = autoteste_conversao()
+        linhas.append("conversão de teste: " + ("ok" if ok else f"*falhou* — {detalhe}"))
+    else:
+        linhas.append(f"ffmpeg: *não encontrado* (procurei '{FFMPEG_BIN}')")
+        linhas.append("→ `sudo apt install ffmpeg` e reinicie a Aurora")
+
+    if _stt_disponivel():
+        try:
+            versao = importlib.metadata.version("SpeechRecognition")
+        except Exception:  # pragma: no cover
+            versao = "instalado"
+        backend = "?"
+        try:
+            from refatored.speech_input import speech_input
+
+            speech_input.ensure_ready()
+            backend = speech_input._backend or "?"
+        except Exception:
+            backend = "indisponível"
+        linhas.append(f"SpeechRecognition: {versao}")
+        aviso = " (nuvem — o áudio sai da rede local)" if backend == "google" else ""
+        linhas.append(f"transcrição: {backend}{aviso}")
+    else:
+        linhas.append("SpeechRecognition: *não instalado*")
+
+    erro = ultimo_erro()
+    if erro:
+        linhas.append("")
+        linhas.append(f"⚠️ último erro ({erro.get('quando')}): {erro.get('codigo')}")
+        if erro.get("detalhe"):
+            linhas.append(f"`{erro['detalhe'][:300]}`")
+    else:
+        linhas.append("")
+        linhas.append("último áudio: nenhum problema registrado.")
+
+    linhas.append("")
+    linhas.append("_Teste real: mande um áudio de 3 segundos dizendo \"que horas são\"._")
+    return "\n".join(linhas)
+
+
+def _cmd_audio(_chat_id: str, _argumentos: str, _contexto: Dict[str, Any]) -> str:
+    """/audio — o que falta (se falta algo) para a Aurora ouvir seus áudios."""
+    try:
+        return diagnostico()
+    except Exception as exc:  # pragma: no cover - defensivo
+        logger.exception("Falha no diagnóstico de áudio.")
+        return f"Não consegui montar o diagnóstico de áudio: {exc}"
+
+
+def register_telegram_commands() -> bool:
+    """Registra `/audio` (idempotente)."""
+    try:
+        from refatored import telegram_bot
+
+        telegram_bot.register_command("audio", _cmd_audio)
+        logger.debug("Comando /audio registrado no Telegram.")
+        return True
+    except Exception as exc:  # pragma: no cover
+        logger.warning("Não consegui registrar o /audio: %s", exc)
+        return False
 
 
 # --------------------------------------------------------------------------- #
@@ -179,21 +470,14 @@ def _deve_responder_em_audio(chat_id: str, texto: str) -> bool:
         from refatored import telegram_voice
 
         preferencia = telegram_voice.preferencia(chat_id)
-    except Exception:  # pragma: no cover
-        preferencia = None
-
-    try:
-        from refatored import telegram_voice
-
         # Pedido explícito na própria fala vence até o `/voz on`.
         if telegram_voice.pediu_texto(texto):
             return False
     except Exception:  # pragma: no cover
-        pass
+        preferencia = None
 
     if preferencia is not None:
         return bool(preferencia)
-    # Sem `/voz` salvo: espelha a entrada (áudio → áudio), que é a regra desta fase.
     return True
 
 
@@ -225,6 +509,7 @@ def handle_audio(chat_id: str, _mensagem: Dict[str, Any],
 
     audio = telegram_bot.download_file(str(file_id), max_bytes=MAX_BYTES)
     if not audio:
+        _registrar_erro("download", f"getFile falhou para {file_id}")
         _responder_texto(chat_id, MENSAGENS_ERRO["download"])
         return None
 
@@ -233,6 +518,14 @@ def handle_audio(chat_id: str, _mensagem: Dict[str, Any],
         _responder_texto(chat_id, MENSAGENS_ERRO.get(erro or "transcricao",
                                                       MENSAGENS_ERRO["transcricao"]))
         return None
+
+    # LGPD: o texto transcrito não vai para o log sem AURORA_LOG_TRANSCRIPTS=true.
+    try:
+        from refatored.config import redact_transcript
+
+        logger.info("Áudio recebido transcrito: '%s'", redact_transcript(texto, max_chars=160))
+    except Exception:  # pragma: no cover
+        logger.debug("Áudio recebido transcrito (%d caracteres).", len(texto))
 
     _despachar(chat_id, texto)
     return None
@@ -253,16 +546,23 @@ def _despachar(chat_id: str, texto: str) -> None:
 
 
 def install() -> bool:
-    """Liga o handler de áudio no transporte. Idempotente."""
+    """Liga o handler de áudio e o `/audio` no transporte. Idempotente."""
     try:
         from refatored import telegram_bot
 
         telegram_bot.register_audio_handler(handle_audio)
+        register_telegram_commands()
+
         estado = motor_disponivel()
-        if not estado["recognizer"] or not estado["ffmpeg"]:
-            logger.info(
-                "Áudio do Telegram registrado, mas incompleto (recognizer=%s, ffmpeg=%s).",
-                estado["recognizer"], estado["ffmpeg"],
+        if not estado["ffmpeg"]:
+            logger.warning(
+                "Áudio do Telegram: ffmpeg não encontrado — notas de voz não serão "
+                "transcritas até instalar (sudo apt install ffmpeg). Use /audio no chat."
+            )
+        elif not estado["recognizer"]:
+            logger.warning(
+                "Áudio do Telegram: SpeechRecognition não instalado no venv — "
+                "notas de voz não serão transcritas. Use /audio no chat."
             )
         else:
             logger.debug("Handler de áudio do Telegram instalado.")

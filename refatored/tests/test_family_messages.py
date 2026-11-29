@@ -197,6 +197,10 @@ class ForwardTests(FamilyTestCase):
         self.assertEqual(fm.count_pending(), 1)
         self.assertIsNotNone(registro)
 
+    def test_padrao_de_fabrica_encaminha(self):
+        # F4.4: sem variável no .env, recado endereçado já sai como mensagem.
+        self.assertTrue(fm.FORWARD_DEFAULT)
+
     def test_padrao_nao_encaminha(self):
         with patch.object(fm, "FORWARD_DEFAULT", False), patch(
             "refatored.telegram_bot.send_message"
@@ -212,6 +216,180 @@ class ForwardTests(FamilyTestCase):
         send.assert_called_once()
 
 
+# ============================================================ RECADOS POR PESSOA (F4.4)
+class RecadosPorPessoaTests(FamilyTestCase):
+    """Opção A: cada um vê os seus (recebidos e enviados); a casa só com `/recados todos`."""
+
+    def setUp(self):
+        super().setUp()
+        # Maria ganha um chat próprio neste cenário (o fixture a deixa sem celular).
+        from refatored import identity
+
+        self.identity = identity
+        self.familia = {
+            "members": {
+                "joao": {
+                    "name": "João", "article": "o", "aliases": ["joão"],
+                    "telegram_chat_id": "111", "person_entity": "person.joao",
+                },
+                "maria": {
+                    "name": "Maria", "article": "a", "aliases": ["maria"],
+                    "telegram_chat_id": "222", "person_entity": "person.maria",
+                },
+            }
+        }
+        self.family_file.write_text(json.dumps(self.familia), encoding="utf-8")
+        fm._cache.update({"stamp": None, "path": None, "members": {}})
+
+        from refatored import telegram_bot as tb
+
+        self.tb = tb
+        self._originais_tb = {
+            "TELEGRAM_ENABLED": tb.TELEGRAM_ENABLED,
+            "ALLOWED_CHAT_IDS": tb.ALLOWED_CHAT_IDS,
+            "BOT_TOKEN": tb.BOT_TOKEN,
+        }
+        tb.TELEGRAM_ENABLED = True
+        tb.BOT_TOKEN = "123456:AAFAKEtokenPARAtesteNAOusar"
+        tb.ALLOWED_CHAT_IDS = frozenset({"111", "222"})
+        tb._command_handlers.clear()
+        fm.register_telegram_commands()
+
+    def tearDown(self):
+        for chave, valor in self._originais_tb.items():
+            setattr(self.tb, chave, valor)
+        self.tb._command_handlers.clear()
+        super().tearDown()
+
+    def _recado_da_maria_para_joao(self):
+        """Maria escreve no chat dela; a entrega no chat do João é o que se observa."""
+        enviados = []
+
+        def send(chat_id, texto, **_):
+            enviados.append((str(chat_id), texto))
+            return True
+
+        with patch.object(self.tb, "send_message", side_effect=send):
+            with self.identity.chat_context("222"):
+                fala = fm.parse_family_local("deixa um recado pro João: lembra de tomar água")
+        return fala, enviados
+
+    # ---------------------------------------------------------------- entrega
+    def test_recado_enderecado_chega_como_mensagem_so_para_o_destinatario(self):
+        fala, enviados = self._recado_da_maria_para_joao()
+        self.assertIn("mandei no Telegram", fala)
+        self.assertEqual([chat for chat, _ in enviados], ["111"])
+        texto = enviados[0][1]
+        self.assertIn("Recado de Maria", texto)
+        self.assertIn("Lembra de tomar água", texto)
+
+    def test_recado_entregue_sai_da_caixa_de_pendentes(self):
+        self._recado_da_maria_para_joao()
+        self.assertEqual(fm.pending("joao"), [])
+        self.assertEqual(fm.recebidos("maria"), [])
+
+    def test_recado_sem_chat_mapeado_continua_esperando(self):
+        with patch.object(self.tb, "send_message", return_value=True) as send:
+            with self.identity.chat_context("222"):
+                fala = fm.parse_family_local("deixa um recado pra Ana: chegou encomenda")
+        self.assertIn("esperando aqui", fala)
+        send.assert_not_called()
+
+    # ---------------------------------------------------------------- dono
+    def test_recado_do_telegram_guarda_o_chat_de_quem_criou(self):
+        self._recado_da_maria_para_joao()
+        registro = fm.get(1)
+        self.assertEqual(registro["owner_chat_id"], "222")
+        self.assertEqual(registro["sender"], "Maria")
+
+    def test_recado_da_voz_continua_sem_dono(self):
+        with patch.object(self.tb, "send_message", return_value=True):
+            fm.parse_family_local("deixa um recado pro João: a chave está no gancho")
+        registro = fm.get(1)
+        self.assertIsNone(registro["owner_chat_id"])
+
+    # ---------------------------------------------------------------- listagem
+    def _cmd(self, chat, args=""):
+        with patch.object(self.tb, "send_message", return_value=True):
+            with self.identity.chat_context(chat):
+                return self.tb._command_handlers["recados"](chat, args, {})
+
+    def test_caixa_do_joao_mostra_o_dele(self):
+        with patch.object(self.tb, "send_message", return_value=True):
+            fm.create("joao", "o bolo está no forno", sender="Maria", forward=False)
+        texto = self._cmd("111")
+        self.assertIn("Recados pra você", texto)
+        self.assertIn("O bolo está no forno", texto)
+
+    def test_caixa_da_maria_mostra_o_que_ela_mandou(self):
+        self._recado_da_maria_para_joao()
+        texto = self._cmd("222")
+        self.assertIn("Que você mandou", texto)
+        self.assertIn("Lembra de tomar água", texto)
+        self.assertIn("entregue", texto)
+        self.assertNotIn("Recados pra você", texto)
+
+    def test_terceiro_nao_ve_recado_alheio(self):
+        with patch.object(self.tb, "send_message", return_value=True):
+            fm.create("joao", "o bolo está no forno", sender="Maria", forward=False)
+        texto = self._cmd("222")   # Maria é a autora: vê porque mandou
+        self.assertIn("O bolo está no forno", texto)
+
+        fm._cache.update({"stamp": None, "path": None, "members": {}})
+        familia = {"members": {
+            "joao": {"name": "João", "telegram_chat_id": "111"},
+            "maria": {"name": "Maria", "telegram_chat_id": "222"},
+            "ana": {"name": "Ana", "telegram_chat_id": "333"},
+        }, }
+        self.family_file.write_text(json.dumps(familia), encoding="utf-8")
+        fm._cache.update({"stamp": None, "path": None, "members": {}})
+        self.tb.ALLOWED_CHAT_IDS = frozenset({"111", "222", "333"})
+        texto_ana = self._cmd("333")
+        self.assertNotIn("O bolo está no forno", texto_ana)
+
+    def test_recados_todos_mostra_a_casa(self):
+        with patch.object(self.tb, "send_message", return_value=True):
+            fm.create("joao", "o bolo está no forno", sender="Maria", forward=False)
+        texto = self._cmd("222", "todos")
+        self.assertIn("visão da casa", texto)
+        self.assertIn("O bolo está no forno", texto)
+
+    def test_nao_da_pra_pedir_recado_de_outra_pessoa_pelo_nome(self):
+        texto = self._cmd("222", "pro joao")
+        self.assertIn("não são meus pra mostrar", texto)
+
+    def test_pedir_o_proprio_nome_funciona(self):
+        with patch.object(self.tb, "send_message", return_value=True):
+            fm.create("maria", "chegou encomenda", sender="João", forward=False)
+        self.assertIn("Chegou encomenda", self._cmd("222", "pro maria"))
+
+    # ---------------------------------------------------------------- ações
+    def test_autor_nao_conclui_recado_do_outro(self):
+        with patch.object(self.tb, "send_message", return_value=True):
+            fm.create("joao", "o bolo está no forno", sender="Maria", forward=False)
+        texto = self._cmd("222", "feito 1")
+        self.assertIn("quem recebeu", texto)
+        self.assertEqual(fm.get(1)["status"], "pending")
+
+    def test_destinatario_conclui(self):
+        with patch.object(self.tb, "send_message", return_value=True):
+            fm.create("joao", "o bolo está no forno", sender="Maria", forward=False)
+        self.assertIn("marcado como entregue", self._cmd("111", "feito 1"))
+        self.assertEqual(fm.get(1)["status"], "delivered")
+
+    def test_terceiro_nao_acha_o_id(self):
+        with patch.object(self.tb, "send_message", return_value=True):
+            fm.create("joao", "o bolo está no forno", sender="Maria", forward=False)
+        self.assertIn("Não achei", self._cmd("222", "feito 9"))
+
+    def test_contagem_do_status_e_por_pessoa(self):
+        with patch.object(self.tb, "send_message", return_value=True):
+            fm.create("joao", "o bolo está no forno", sender="Maria", forward=False)
+        self.assertEqual(fm.count_pending(owner="111"), 1)
+        self.assertEqual(fm.count_pending(owner="222"), 0)
+        self.assertEqual(fm.count_pending(), 1)   # casa/CLI vê tudo
+
+
 # ============================================================ PARSER DE CRIAÇÃO
 class CreateParserTests(FamilyTestCase):
     def _criar(self, frase):
@@ -219,8 +397,15 @@ class CreateParserTests(FamilyTestCase):
             return fm.parse_family_local(frase)
 
     def test_forma_com_recado_pro(self):
-        self.assertIn("Deixei o recado pra João", self._criar("deixa um recado pro João: a chave está no gancho"))
-        self.assertEqual(fm.pending()[0]["content"], "A chave está no gancho")
+        # F4.4: João tem chat mapeado → o recado sai como mensagem na hora.
+        fala = self._criar("deixa um recado pro João: a chave está no gancho")
+        self.assertIn("mandei no Telegram", fala)
+        self.assertEqual(fm.pending(), [])
+
+    def test_recado_para_quem_nao_tem_chat_fica_pendente(self):
+        fala = self._criar("deixa um recado pra Maria: o almoço tá no forno")
+        self.assertIn("esperando aqui", fala)
+        self.assertEqual(fm.pending()[0]["recipient"], "Maria")
 
     def test_forma_dizendo_que(self):
         self._criar("deixa um recado pra Maria dizendo que o almoço tá no forno")
@@ -228,7 +413,15 @@ class CreateParserTests(FamilyTestCase):
 
     def test_forma_curta_recado_pro(self):
         self._criar("recado pro joao: o cachorro já comeu")
-        self.assertEqual(fm.pending()[0]["recipient"], "João")
+        conn = storage.connect()
+        try:
+            linha = conn.execute(
+                "SELECT * FROM family_messages ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertEqual(linha["recipient"], "João")
+        self.assertEqual(linha["content"], "O cachorro já comeu")
 
     def test_forma_avisa_a_pessoa_que(self):
         self._criar("avisa a Maria que o pacote chegou")

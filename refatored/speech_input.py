@@ -145,6 +145,22 @@ class SpeechInputManager:
                 logger.debug(f"Erro no Google Speech fallback: {e}")
                 raise
 
+    def transcrever_arquivo(self, caminho: str) -> str:
+        """
+        Transcreve um arquivo de áudio do disco (usado pelo áudio recebido no Telegram).
+
+        O `speech_recognition` só abre WAV, AIFF e FLAC — quem chama precisa converter
+        antes (o Telegram grava Ogg/Opus; `telegram_audio` converte com ffmpeg). Reusar
+        este método é o que garante um STT só na casa: mesmo provedor, mesmas regras de
+        privacidade e mesmo aviso de nuvem no boot.
+        """
+        if not self.ensure_ready():
+            raise RuntimeError("reconhecedor de voz indisponível")
+
+        with self._sr_module.AudioFile(caminho) as fonte:
+            dados = self._recognizer.record(fonte)
+        return self.transcribe_audio(dados)
+
     def aguardar_ativacao(self, timeout: float = 5, phrase_time_limit: float = 2.5) -> bool:
         """Escuta continuamente aguardando a palavra de ativação ('aurora')."""
         if not self._initialized:

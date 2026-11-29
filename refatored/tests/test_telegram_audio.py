@@ -1,11 +1,13 @@
 """
-Áudio recebido no Telegram (F4.4): transcrição → roteador → resposta em áudio.
+Áudio recebido no Telegram (F4.4): conversão → transcrição → roteador → resposta.
 
-Nada aqui faz rede nem decodifica som de verdade: `download_file` e `transcrever` são
-substituídos. O que precisa ficar provado é o contrato — áudio entra, áudio sai; o
-mesmo roteador do texto atende; e o que não dá para ouvir é dito, não engolido.
+Nada aqui faz rede nem chama o Google: `download_file` e o STT são substituídos. O ffmpeg,
+quando precisa existir de verdade, é um **script falso** com o mesmo contrato da linha de
+comando (lê `-i`, escreve o último argumento) — assim o `subprocess` real é exercitado,
+inclusive o caso de falha com stderr.
 """
 
+import importlib
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -258,10 +260,193 @@ class InstalacaoTests(BaseAudioTest):
         estado = telegram_audio.motor_disponivel()
         self.assertEqual(set(estado), {"recognizer", "ffmpeg"})
 
+    def test_install_registra_o_comando_audio(self):
+        self.assertTrue(telegram_audio.install())
+        self.assertIn("audio", tb._command_handlers)
+
     def test_extensao_pelo_mime(self):
         self.assertEqual(telegram_audio._extensao({"mime_type": "audio/ogg"}), ".oga")
         self.assertEqual(telegram_audio._extensao({"file_name": "recado.mp3"}), ".mp3")
         self.assertEqual(telegram_audio._extensao({}), ".oga")
+
+
+# ============================================================ FFMPEG / CONVERSÃO
+FAKE_FFMPEG = r"""#!/bin/sh
+# ffmpeg de mentira para os testes: mesmo contrato de linha de comando.
+#   -version / -decoders     : imprime e sai
+#   -i <entrada> ... <saida> : grava um WAV válido (ou falha, se FAKE_FFMPEG_FAIL=1)
+case "$*" in
+  *-version*) echo "ffmpeg version 9.9-fake"; exit 0 ;;
+  *-decoders*) echo "Decoders:"; echo " V..... opus  Opus (decoder)"; exit 0 ;;
+esac
+if [ "$FAKE_FFMPEG_FAIL" = "1" ]; then
+  echo "entrada.oga: Invalid data found when processing input" >&2
+  exit 1
+fi
+for arg in "$@"; do ultimo="$arg"; done
+python3 - "$ultimo" <<'PYEOF'
+import struct, sys, wave
+caminho = sys.argv[1]
+if caminho.endswith(".ogg") or caminho.endswith(".oga"):
+    with open(caminho, "wb") as saida:
+        saida.write(b"OggS" + struct.pack("B", 0) * 64)
+else:
+    with wave.open(caminho, "wb") as wav:
+        wav.setnchannels(1)
+        wav.setsampwidth(2)
+        wav.setframerate(16000)
+        wav.writeframes(struct.pack("<h", 0) * 1600)
+PYEOF
+exit 0
+"""
+
+
+class FfmpegFalso:
+    """Cria um `ffmpeg` de mentira numa pasta temporária e põe no PATH do teste."""
+
+    def __init__(self, pasta: str):
+        self.caminho = Path(pasta) / "ffmpeg"
+        self.caminho.write_text(FAKE_FFMPEG, encoding="utf-8")
+        self.caminho.chmod(0o755)
+
+    def __enter__(self):
+        self._antes = telegram_audio.FFMPEG_BIN
+        telegram_audio.FFMPEG_BIN = str(self.caminho)
+        return self
+
+    def __exit__(self, *_):
+        telegram_audio.FFMPEG_BIN = self._antes
+
+
+class ConversaoTests(BaseAudioTest):
+    def setUp(self):
+        super().setUp()
+        self.pasta = Path(self._tmp.name)
+
+    def _com_ffmpeg(self):
+        return FfmpegFalso(str(self.pasta))
+
+    def test_converte_para_wav_16k_mono(self):
+        origem = self.pasta / "entrada.oga"
+        origem.write_bytes(b"OggS" + b"\x00" * 50)
+        with self._com_ffmpeg():
+            saida, motivo = telegram_audio.converter_para_wav(str(origem))
+        self.assertEqual(motivo, "")
+        self.assertTrue(saida and Path(saida).exists())
+        import wave
+
+        with wave.open(saida) as wav:
+            self.assertEqual(wav.getframerate(), telegram_audio.TAXA_WAV)
+            self.assertEqual(wav.getnchannels(), 1)
+
+    def test_conversao_usa_as_flags_do_stt(self):
+        origem = self.pasta / "entrada.oga"
+        origem.write_bytes(b"OggS" + b"\x00" * 50)
+        capturado = {}
+        real = telegram_audio.subprocess.run
+
+        def espiao(comando, **kwargs):
+            capturado["comando"] = comando
+            return real(comando, **kwargs)
+
+        with self._com_ffmpeg(), patch.object(telegram_audio.subprocess, "run", espiao):
+            telegram_audio.converter_para_wav(str(origem))
+        comando = " ".join(capturado["comando"])
+        self.assertIn("-ac 1", comando)
+        self.assertIn(f"-ar {telegram_audio.TAXA_WAV}", comando)
+        self.assertIn("pcm_s16le", comando)
+
+    def test_falha_do_ffmpeg_devolve_o_motivo_real(self):
+        origem = self.pasta / "entrada.oga"
+        origem.write_bytes(b"isto nao e audio")
+        with self._com_ffmpeg(), patch.dict("os.environ", {"FAKE_FFMPEG_FAIL": "1"}):
+            saida, motivo = telegram_audio.converter_para_wav(str(origem))
+        self.assertIsNone(saida)
+        self.assertIn("Invalid data", motivo)
+
+    def test_sem_ffmpeg_no_path(self):
+        with patch.object(telegram_audio, "FFMPEG_BIN", "ffmpeg-que-nao-existe"):
+            saida, motivo = telegram_audio.converter_para_wav("/tmp/qualquer.oga")
+        self.assertIsNone(saida)
+        self.assertIn("não encontrado", motivo)
+
+    def test_transcrever_sem_ffmpeg_devolve_codigo(self):
+        with patch.object(telegram_audio, "FFMPEG_BIN", "ffmpeg-que-nao-existe"), patch.object(
+            telegram_audio, "_stt_disponivel", return_value=True
+        ):
+            texto, erro = telegram_audio.transcrever(b"OggS", ".oga")
+        self.assertIsNone(texto)
+        self.assertEqual(erro, "sem_ffmpeg")
+        self.assertEqual(telegram_audio.ultimo_erro()["codigo"], "sem_ffmpeg")
+
+    def test_pipeline_completo_ate_o_audio_data(self):
+        """bytes → ffmpeg → WAV de verdade → sr.AudioFile → AudioData (STT mockado)."""
+        try:
+            importlib.import_module("speech_recognition")
+        except Exception:
+            self.skipTest("speech_recognition não instalado neste ambiente")
+
+        from refatored.speech_input import speech_input
+
+        capturado = {}
+
+        def falso_transcribe(audio_data):
+            capturado["taxa"] = audio_data.sample_rate
+            capturado["bytes"] = len(audio_data.get_raw_data())
+            return "que horas são?"
+
+        with self._com_ffmpeg(), patch.object(
+            speech_input, "transcribe_audio", side_effect=falso_transcribe
+        ):
+            texto, erro = telegram_audio.transcrever(b"OggS" + b"\x00" * 100, ".oga")
+
+        self.assertIsNone(erro)
+        self.assertEqual(texto, "que horas são?")
+        self.assertEqual(capturado["taxa"], telegram_audio.TAXA_WAV)
+        self.assertGreater(capturado["bytes"], 0)
+
+    def test_falha_de_conversao_vira_codigo_formato(self):
+        origem = self.pasta / "entrada.oga"
+        origem.write_bytes(b"isto nao e audio")
+        with self._com_ffmpeg(), patch.dict("os.environ", {"FAKE_FFMPEG_FAIL": "1"}):
+            texto, erro = telegram_audio.transcrever(origem.read_bytes(), ".oga")
+        self.assertIsNone(texto)
+        self.assertEqual(erro, "formato")
+        self.assertIn("Invalid data", telegram_audio.ultimo_erro()["detalhe"])
+
+
+# ============================================================ DIAGNÓSTICO
+class DiagnosticoTests(BaseAudioTest):
+    def test_autoteste_prova_o_caminho_do_telegram(self):
+        with FfmpegFalso(self._tmp.name):
+            ok, detalhe = telegram_audio.autoteste_conversao()
+        self.assertTrue(ok, detalhe)
+
+    def test_diagnostico_mostra_ffmpeg_e_ultimo_erro(self):
+        telegram_audio._registrar_erro("formato", "Invalid data found")
+        with FfmpegFalso(self._tmp.name):
+            texto = telegram_audio.diagnostico()
+        self.assertIn("ffmpeg", texto)
+        self.assertIn("9.9-fake", texto)
+        self.assertIn("opus (ler o .oga do Telegram): sim", texto)
+        self.assertIn("conversão de teste: ok", texto)
+        self.assertIn("último erro", texto)
+        self.assertIn("Invalid data found", texto)
+
+    def test_diagnostico_sem_ffmpeg_ensina_o_comando(self):
+        with patch.object(telegram_audio, "FFMPEG_BIN", "ffmpeg-que-nao-existe"):
+            texto = telegram_audio.diagnostico()
+        self.assertIn("não encontrado", texto)
+        self.assertIn("apt install ffmpeg", texto)
+
+    def test_comando_audio_responde(self):
+        with FfmpegFalso(self._tmp.name):
+            resposta = telegram_audio._cmd_audio(CHAT, "", {})
+        self.assertIn("Áudio recebido", resposta)
+
+    def tearDown(self):
+        telegram_audio._registrar_sucesso()
+        super().tearDown()
 
 
 if __name__ == "__main__":

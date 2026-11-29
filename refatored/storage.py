@@ -55,7 +55,7 @@ LOCAL_TZ_NAME = (
 BUSY_TIMEOUT_MS = max(1000, int(os.getenv("AURORA_DB_BUSY_TIMEOUT_MS", "5000")))
 
 # Incremente ao adicionar um item em MIGRATIONS.
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _FALLBACK_OFFSET = timedelta(hours=-3)  # America/Sao_Paulo, sem horário de verão desde 2019
 
@@ -277,7 +277,23 @@ MIGRATION_5 = """
 ALTER TABLE reminders ADD COLUMN owner_chat_id TEXT;
 """
 
-MIGRATIONS: List[str] = [MIGRATION_1, MIGRATION_2, MIGRATION_3, MIGRATION_4, MIGRATION_5]
+MIGRATION_6 = """
+-- F4.4 — recados também passam a saber de quem são.
+--   owner_chat_id -> chat de quem criou (NULL = criado pela voz/CLI, é da casa).
+-- A visibilidade é a de "duas pontas": quem manda e quem recebe veem; o resto da casa
+-- só com `/recados todos`.
+ALTER TABLE family_messages ADD COLUMN owner_chat_id TEXT;
+CREATE INDEX IF NOT EXISTS ix_family_messages_owner ON family_messages(owner_chat_id);
+"""
+
+MIGRATIONS: List[str] = [
+    MIGRATION_1,
+    MIGRATION_2,
+    MIGRATION_3,
+    MIGRATION_4,
+    MIGRATION_5,
+    MIGRATION_6,
+]
 
 # Tabelas que o selftest confere (falha cedo se uma migração estiver incompleta).
 EXPECTED_TABLES = frozenset(

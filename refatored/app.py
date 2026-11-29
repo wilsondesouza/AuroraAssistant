@@ -97,12 +97,12 @@ def _register_telegram_commands() -> None:
             "/status — como estou agora\n"
             "/lista — listas de compras e tarefas\n"
             "/lembretes — agenda e lembretes ativos\n"
-            "/recados — recados pendentes\n"
+            "/recados — os seus recados (/recados todos: visão da casa)\n"
             "/rotinas — rotinas e cenas da casa\n"
             "/avisos — avisos proativos da casa (/avisos testar <regra>)\n"
             "/voz on|off — também responder em áudio por aqui\n"
             "Áudio de voz: manda um recado falado que eu transcrevo e respondo "
-            "no mesmo formato.\n"
+            "no mesmo formato. /audio mostra o diagnóstico se algo falhar.\n"
             "/insights <pergunta> — energia, tempo ligado, horário de abertura\n"
             "Modo cozinha por voz: \"vamos fazer bolo de cenoura\" e depois "
             "\"próximo\", \"repete\", \"ingredientes\", \"sair do modo cozinha\".\n"
@@ -126,7 +126,7 @@ def _register_telegram_commands() -> None:
             f"Agenda: {len(scheduler.snapshot())} job(s) pendente(s)",
             f"Lista de compras: {lists.count('compras')} item(ns)",
             f"Lembretes: {reminders.count_active(owner=_chat_do_turno())} ativo(s)",
-            f"Recados: {family_messages.count_pending()} pendente(s)",
+            f"Recados: {family_messages.count_pending(owner=_chat_do_turno())} pendente(s)",
             f"Rotinas: {routines.count()} ativa(s)",
             "Modo cozinha: "
             + (

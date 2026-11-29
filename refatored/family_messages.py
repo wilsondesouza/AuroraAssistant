@@ -54,8 +54,11 @@ FAMILY_FILE = Path(
 SELF = (os.getenv("FAMILY_SELF") or "").strip()
 
 # Encaminhar automaticamente para o Telegram de quem tem chat mapeado.
-# Padrão desligado: recado é para ser ouvido em casa, não para apitar no celular.
-FORWARD_DEFAULT = (os.getenv("FAMILY_FORWARD_TO_TELEGRAM", "0") or "0").lower() in (
+#
+# F4.4: o padrão passou a ser **ligado**. Recado com destinatário identificado é uma
+# mensagem para aquela pessoa — guardá-lo em silêncio até ela perguntar "tem recado pra
+# mim?" era o mesmo que não entregar. `FAMILY_FORWARD_TO_TELEGRAM=0` desliga de volta.
+FORWARD_DEFAULT = (os.getenv("FAMILY_FORWARD_TO_TELEGRAM", "1") or "1").lower() in (
     "1", "true", "yes", "on",
 )
 
@@ -222,19 +225,33 @@ def ensure_messages() -> bool:
     return storage.ensure_schema()
 
 
+def _dono_do_turno() -> Optional[str]:
+    """Chat de quem está criando o recado (None na voz/CLI: o recado é da casa)."""
+    try:
+        from refatored import identity
+
+        return identity.current_chat()
+    except Exception:  # pragma: no cover
+        return None
+
+
 def create(
     recipient: str,
     content: str,
     sender: Optional[str] = None,
     forward: Optional[bool] = None,
     source: str = "voice",
+    owner_chat_id: Optional[str] = None,
 ) -> Optional[Dict[str, Any]]:
     """
     Guarda o recado e devolve o registro criado (com o morador resolvido).
 
-    `forward=None` decide pelo que o morador tem mapeado + `FAMILY_FORWARD_TO_TELEGRAM`.
-    Só marca `delivered` quando o Telegram **confirmou** o envio; se falhar, o recado
-    continua pendente para ser ouvido em casa.
+    `forward=None` decide pelo que o morador tem mapeado + `FAMILY_FORWARD_TO_TELEGRAM`
+    (ligado por padrão na F4.4): recado endereçado a alguém com chat **sai como mensagem
+    na hora**, e só naquele chat. Se o Telegram recusar, o recado continua pendente.
+
+    `owner_chat_id` é o chat de quem criou. Recado pedido pela voz da casa fica sem dono
+    — é da casa, como os lembretes criados pela voz.
     """
     if not storage.ensure_schema():
         return None
@@ -253,7 +270,15 @@ def create(
         logger.warning("Limite de %d recados pendentes para %s atingido.", MAX_PENDING, destino)
         return None
 
-    quem = self_identity() if sender is None else {"name": display_name(sender) or DEFAULT_SENDER}
+    dono = str(owner_chat_id).strip() if owner_chat_id is not None else (_dono_do_turno() or "")
+
+    if sender is None:
+        # Quem manda: a pessoa do chat, quando o recado nasce no Telegram. Sem isso, o
+        # bilhete chegava assinado pela casa ("alguém") e não dava para saber de quem é.
+        autor_do_chat = _nome_do_chat(dono) if dono else None
+        quem = {"name": autor_do_chat} if autor_do_chat else self_identity()
+    else:
+        quem = {"name": display_name(sender) or DEFAULT_SENDER}
 
     canal = "voice"
     agora = storage.utc_now_iso()
@@ -262,8 +287,8 @@ def create(
         with storage.transaction() as conn:
             cursor = conn.execute(
                 "INSERT INTO family_messages (sender, recipient, content, delivery_channel,"
-                " status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
-                (quem["name"], destino, corpo, canal, agora),
+                " status, created_at, owner_chat_id) VALUES (?, ?, ?, ?, 'pending', ?, ?)",
+                (quem["name"], destino, corpo, canal, agora, dono or None),
             )
             message_id = int(cursor.lastrowid)
     except Exception as exc:
@@ -279,6 +304,7 @@ def create(
         "status": "pending",
         "forwarded": False,
         "source": source,
+        "owner_chat_id": dono or None,
     }
     logger.info("Recado #%s de %s para %s guardado.", message_id, quem["name"], destino)
 
@@ -302,9 +328,12 @@ def _forward_to_telegram(registro: Dict[str, Any]) -> bool:
     if not chat_id:
         return False
 
+    # Mesmo formato do anúncio: cabeçalho com autor, corpo, e uma linha de contexto.
+    # Aqui o cabeçalho é "de quem", porque o recado é privado de quem recebe.
     texto = (
         f"📬 *Recado de {registro['sender']}*\n{registro['content']}\n\n"
-        f"_Guardado pela Aurora às {storage.now_local().strftime('%d/%m %H:%M')}._"
+        f"_Recebido às {storage.now_local().strftime('%d/%m %H:%M')} · "
+        f"/recados pra ver os seus._"
     )
     try:
         enviado = telegram_bot.send_message(chat_id, texto)
@@ -341,6 +370,78 @@ def get(message_id: int) -> Optional[Dict[str, Any]]:
             conn.close()
 
 
+def _nome_do_chat(chat_id: Any) -> Optional[str]:
+    """Nome do morador dono desse chat (None quando o chat não está no `family.json`)."""
+    chave = str(chat_id or "").strip()
+    if not chave:
+        return None
+    try:
+        from refatored import identity
+
+        pessoa = identity.person_for_chat(chave)
+    except Exception:  # pragma: no cover
+        pessoa = None
+    return str((pessoa or {}).get("name") or "").strip() or None
+
+
+def _pode_ver(registro: Dict[str, Any], chat_id: Any) -> bool:
+    """
+    Regra de visibilidade do recado (F4.4, opção A): quem manda e quem recebe.
+
+    Chat autorizado sem pessoa mapeada é tratado como a casa — é o mesmo critério dos
+    lembretes: sem dono identificável, não há como esconder nada de ninguém.
+    """
+    chave = str(chat_id or "").strip()
+    if not chave:
+        return True
+    meu = _nome_do_chat(chave)
+    if not meu:
+        return True
+    meu = normalize(meu)
+    return meu in (normalize(registro.get("recipient") or ""),
+                   normalize(registro.get("sender") or ""))
+
+
+def _pode_concluir(registro: Dict[str, Any], chat_id: Any) -> bool:
+    """
+    Concluir ("feito") é ação de quem **recebeu** o recado.
+
+    Quem mandou não fecha o bilhete do outro: o "feito" quer dizer "eu li", e quem lê é
+    o destinatário. Sem pessoa mapeada no chat, vale a casa (mesmo critério dos lembretes).
+    """
+    chave = str(chat_id or "").strip()
+    if not chave:
+        return True
+    meu = _nome_do_chat(chave)
+    if not meu:
+        return True
+    return normalize(meu) == normalize(registro.get("recipient") or "")
+
+
+def recebidos(person: str, limit: int = 20) -> List[Dict[str, Any]]:
+    """Recados **para** essa pessoa, ainda pendentes (o que ela precisa ver)."""
+    return pending(display_name(person), limit=limit)
+
+
+def enviados(person: str, limit: int = 10) -> List[Dict[str, Any]]:
+    """Recados que essa pessoa mandou, do mais novo para o mais antigo (qualquer status)."""
+    conn = None
+    try:
+        conn = storage.connect()
+        linhas = conn.execute(
+            "SELECT * FROM family_messages WHERE sender = ?"
+            " ORDER BY created_at DESC, id DESC LIMIT ?",
+            (display_name(person), int(limit)),
+        ).fetchall()
+        return [dict(linha) for linha in linhas]
+    except Exception as exc:
+        logger.debug("Falha ao listar recados enviados: %s", exc)
+        return []
+    finally:
+        if conn is not None:
+            conn.close()
+
+
 def pending(recipient: Optional[str] = None, limit: int = 50) -> List[Dict[str, Any]]:
     """Recados ainda não entregues, do mais antigo para o mais novo."""
     conn = None
@@ -368,7 +469,16 @@ def pending(recipient: Optional[str] = None, limit: int = 50) -> List[Dict[str, 
             conn.close()
 
 
-def count_pending(recipient: Optional[str] = None) -> int:
+def count_pending(recipient: Optional[str] = None, owner: Optional[str] = None) -> int:
+    """
+    Quantos recados pendentes — no escopo de quem pergunta.
+
+    `owner` é o chat do `/status`: a pessoa vê a própria caixa, não a da casa.
+    """
+    if owner:
+        nome = _nome_do_chat(owner)
+        if nome:
+            recipient = nome
     conn = None
     try:
         conn = storage.connect()
@@ -649,26 +759,96 @@ def announce(text: str, sender: Optional[str] = None, channel: str = "auto",
 # FORMATAÇÃO PARA TELA
 # ==========================================
 
-def format_for_telegram(recipient: Optional[str] = None) -> str:
-    registros = pending(recipient)
-    if not registros:
+_STATUS_PT = {
+    "pending": "pendente",
+    "delivered": "entregue",
+    "cancelled": "apagado",
+}
+
+_RODAPE_RECADOS = "/recado <quem>: <texto> · /recado feito 3 · /recados todos (visão da casa)"
+
+
+def _linha_recado(registro: Dict[str, Any], mostrar_destino: bool = False) -> str:
+    quando = storage.to_local(registro["created_at"]).strftime("%d/%m %H:%M")
+    if mostrar_destino:
+        quem = f"*{registro['recipient']}* · de {registro['sender']}"
+    else:
+        quem = f"de *{registro['sender']}*"
+    if registro.get("status") and registro["status"] != "pending":
+        quem += " · " + _STATUS_PT.get(registro["status"], registro["status"])
+    return f"`#{registro['id']}` {quem} · {quando}\n{registro['content']}"
+
+
+def format_for_telegram(
+    recipient: Optional[str] = None,
+    chat_id: Optional[str] = None,
+    todos: bool = False,
+) -> str:
+    """
+    A tela de recados, **no escopo de quem pergunta** (F4.4, opção A).
+
+    * sem chat (voz/CLI) ou `/recados todos`: visão da casa, como antes;
+    * num chat com pessoa mapeada: só os recados dela — os que **recebeu** e os que
+      **mandou** —, porque recado de outra pessoa não é assunto de terceiro;
+    * `/recado pro <nome>`: só o próprio nome; o resto precisa da visão da casa.
+    """
+    chat = str(chat_id).strip() if chat_id else (_dono_do_turno() or "")
+    meu = _nome_do_chat(chat) if chat else None
+
+    if todos or not meu:
+        registros = pending(recipient)
+        if not registros:
+            if recipient:
+                return f"📬 Nenhum recado pendente pro {display_name(recipient)}."
+            return "📬 Nenhum recado pendente."
+        titulo = f"📬 *Recados* ({len(registros)})"
         if recipient:
-            return f"📬 Nenhum recado pendente pro {display_name(recipient)}."
-        return "📬 Nenhum recado pendente."
+            titulo = f"📬 *Recados pro {display_name(recipient)}* ({len(registros)})"
+        elif todos:
+            titulo = f"📬 *Recados — visão da casa* ({len(registros)})"
+        linhas = [titulo]
+        for registro in registros[:20]:
+            linhas.append(_linha_recado(registro, mostrar_destino=True))
+        linhas.append("")
+        linhas.append(_RODAPE_RECADOS)
+        return "\n".join(linhas)
 
-    titulo = f"📬 *Recados* ({len(registros)})"
     if recipient:
-        titulo = f"📬 *Recados pro {display_name(recipient)}* ({len(registros)})"
+        nome = display_name(recipient)
+        if normalize(nome) != normalize(meu):
+            return (
+                f"Os recados pro {nome} não são meus pra mostrar aqui. "
+                "A casa inteira só em `/recados todos`."
+            )
+        registros = recebidos(meu)
+        if not registros:
+            return f"📬 Nenhum recado pendente pra você ({meu})."
+        linhas = [f"📬 *Recados pra você* ({len(registros)})"]
+        linhas.extend(_linha_recado(registro) for registro in registros[:20])
+        linhas.append("")
+        linhas.append(_RODAPE_RECADOS)
+        return "\n".join(linhas)
 
-    linhas = [titulo]
-    for registro in registros[:20]:
-        quando = storage.to_local(registro["created_at"]).strftime("%d/%m %H:%M")
-        linhas.append(
-            f"`#{registro['id']}` *{registro['recipient']}* · de {registro['sender']} · {quando}\n"
-            f"{registro['content']}"
-        )
+    para_mim = recebidos(meu)
+    mandados = enviados(meu, limit=5)
+    if not para_mim and not mandados:
+        return f"📬 Nenhum recado pra você ({meu}) e nenhum enviado por você."
+
+    linhas = []
+    if para_mim:
+        linhas.append(f"📬 *Recados pra você* ({len(para_mim)})")
+        linhas.extend(_linha_recado(registro) for registro in para_mim[:20])
+    else:
+        linhas.append("📬 Nenhum recado novo pra você.")
+
+    if mandados:
+        if linhas:
+            linhas.append("")
+        linhas.append(f"📤 *Que você mandou* ({len(mandados)})")
+        linhas.extend(_linha_recado(registro, mostrar_destino=True) for registro in mandados)
+
     linhas.append("")
-    linhas.append("/recado feito 3 · /recados · /recado <quem>: <texto>")
+    linhas.append(_RODAPE_RECADOS)
     return "\n".join(linhas)
 
 
@@ -789,10 +969,9 @@ def _handle_create(texto: str) -> Union[str, SpokenError]:
         return SpokenError("Recado de quê? Não entendi o que eu devo guardar.")
 
     nome = display_name(destino)
-    if FORWARD_DEFAULT or forcado:
-        registro = create(destino, corpo, forward=forcado or None)
-    else:
-        registro = create(destino, corpo, forward=False)
+    # `forward=None` = decide pelo padrão (hoje ligado) + chat mapeado; `True` quando a
+    # própria frase pediu "no telegram" e aí a falha precisa ser dita.
+    registro = create(destino, corpo, forward=True if forcado else None)
 
     if registro is None:
         return SpokenError(f"Não consegui guardar o recado pra {nome} agora.")
@@ -804,7 +983,10 @@ def _handle_create(texto: str) -> Union[str, SpokenError]:
             f"Guardei o recado pra {nome}, mas não consegui mandar no Telegram. "
             "Ele fica esperando aqui."
         )
-    return f"Deixei o recado pra {nome}. Ele fica esperando aqui."
+    return (
+        f"Deixei o recado pra {nome}. Ele fica esperando aqui — "
+        f"{nome} não tem celular cadastrado."
+    )
 
 
 def _handle_ask(texto: str) -> str:
@@ -882,21 +1064,27 @@ def parse_family_local(mensagem: str) -> Union[str, SpokenError, None]:
 
 def _cmd_recado(chat_id: str, argumentos: str, _contexto: Dict[str, Any]) -> str:
     """
-    `/recados` · `/recado joão: a chave está no gancho` · `/recado feito 3` ·
-    `/recado apagar 3` · `/recado pro joão`
+    `/recados` (os meus) · `/recados todos` (visão da casa) ·
+    `/recado joão: a chave está no gancho` · `/recado feito 3` · `/recado apagar 3` ·
+    `/recado pro joão`
     """
     texto = (argumentos or "").strip()
     if not texto:
-        return format_for_telegram()
+        return format_for_telegram(chat_id=chat_id)
 
     partes = texto.split(None, 1)
     primeiro = normalize(partes[0])
     resto = partes[1] if len(partes) > 1 else ""
 
+    if primeiro in ("todos", "todas", "casa", "geral", "tudo"):
+        return format_for_telegram(chat_id=chat_id, todos=True)
+
     if primeiro in ("feito", "ok", "entregue", "lido", "done"):
-        alvo = _resolve_message(resto)
+        alvo = _resolve_message(resto, chat_id=chat_id)
         if alvo is None:
             return "Não achei esse recado. Manda /recados pra ver os ids."
+        if not _pode_concluir(alvo, chat_id):
+            return "Quem marca o recado como feito é quem recebeu, não quem mandou."
         return (
             f"✅ Recado #{alvo['id']} marcado como entregue."
             if mark_delivered(int(alvo["id"]), channel="telegram")
@@ -904,7 +1092,7 @@ def _cmd_recado(chat_id: str, argumentos: str, _contexto: Dict[str, Any]) -> str
         )
 
     if primeiro in ("apagar", "apaga", "cancelar", "cancela", "remover", "remove"):
-        alvo = _resolve_message(resto)
+        alvo = _resolve_message(resto, chat_id=chat_id)
         if alvo is None:
             return "Não achei esse recado. Manda /recados pra ver os ids."
         return (
@@ -914,7 +1102,7 @@ def _cmd_recado(chat_id: str, argumentos: str, _contexto: Dict[str, Any]) -> str
         )
 
     if primeiro in ("pro", "pra", "para"):
-        return format_for_telegram(resto)
+        return format_for_telegram(resto, chat_id=chat_id)
 
     # "/recado joão: a chave está no gancho" (ou "joão, a chave…")
     partes_criar = re.split(r"\s*[:,-]\s*", texto, maxsplit=1)
@@ -927,7 +1115,13 @@ def _cmd_recado(chat_id: str, argumentos: str, _contexto: Dict[str, Any]) -> str
     if normalize(destino) in ("pro", "pra", "para"):
         destino, _, corpo = partes_criar[1].partition(":")
 
-    registro = create(destino, corpo, forward=True, source=f"telegram:{chat_id}")
+    registro = create(
+        destino,
+        corpo,
+        forward=True,
+        source=f"telegram:{chat_id}",
+        owner_chat_id=chat_id,
+    )
     if registro is None:
         return f"Não consegui guardar o recado pro {display_name(destino)}."
     if registro.get("forwarded"):
@@ -935,15 +1129,25 @@ def _cmd_recado(chat_id: str, argumentos: str, _contexto: Dict[str, Any]) -> str
     return f"✅ Recado guardado pra {registro['recipient']}. Ele fica esperando aqui."
 
 
-def _resolve_message(texto: str) -> Optional[Dict[str, Any]]:
-    """Aceita id (`3`) ou destinatário (`joão`) como alvo."""
+def _resolve_message(texto: str, chat_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """
+    Aceita id (`3`) ou destinatário (`joão`) como alvo — só entre os recados visíveis.
+
+    Id de recado alheio responde "não achei", de propósito: confirmar que existe já
+    contaria o que não é da conta de quem perguntou.
+    """
     limpo = (texto or "").strip()
     if not limpo:
         return None
     if limpo.isdigit():
-        return get(int(limpo))
-    alvos = pending(limpo)
-    return alvos[0] if alvos else None
+        registro = get(int(limpo))
+        if registro is None or not _pode_ver(registro, chat_id):
+            return None
+        return registro
+    for registro in pending(limpo):
+        if _pode_ver(registro, chat_id):
+            return registro
+    return None
 
 
 def _cmd_anuncia(chat_id: str, argumentos: str, _contexto: Dict[str, Any]) -> str:

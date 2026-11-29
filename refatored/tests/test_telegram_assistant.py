@@ -238,18 +238,31 @@ class AssistantTextTests(BaseVozTest):
             self.assertIsNone(telegram_assistant.answer("111222333", "   "))
         proc.assert_not_called()
 
-    def test_texto_e_audio_quando_pedido(self):
+    def test_audio_ligado_manda_so_audio(self):
+        # Com áudio ligado o texto não vai para o chat: fica só no log.
         with patch.object(
             modulo_router.intent_router,
             "processar_mensagem",
             return_value={"intent": "time", "message": "São cinco da tarde.", "success": True},
         ), patch.object(telegram_voice, "speak_reply", return_value=True) as audio, patch.object(
             tb, "send_message"
-        ) as envio:
+        ) as envio, self.assertLogs("refatored.telegram_assistant", level="INFO") as logs:
             resposta = telegram_assistant.answer("111222333", "que horas são? me manda em áudio")
         self.assertIsNone(resposta)
-        self.assertEqual(envio.call_args.args[1], "São cinco da tarde.")
         audio.assert_called_once_with("111222333", "São cinco da tarde.")
+        envio.assert_not_called()
+        self.assertIn("São cinco da tarde.", "\n".join(logs.output))
+
+    def test_audio_que_falha_cai_para_texto(self):
+        with patch.object(
+            modulo_router.intent_router,
+            "processar_mensagem",
+            return_value={"intent": "time", "message": "São cinco da tarde.", "success": True},
+        ), patch.object(telegram_voice, "speak_reply", return_value=False), patch.object(
+            tb, "send_message"
+        ) as envio, self.assertLogs("refatored.telegram_assistant", level="WARNING"):
+            telegram_assistant.answer("111222333", "que horas são? me manda em áudio")
+        self.assertEqual(envio.call_args.args[1], "São cinco da tarde.")
 
     def test_sem_pedido_nao_manda_audio(self):
         with patch.object(

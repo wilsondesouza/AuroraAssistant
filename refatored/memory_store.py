@@ -318,27 +318,32 @@ class MemoryStore:
             finally:
                 conn.close()
 
-    def delete_matching(self, query: str) -> int:
-        """Remove memórias que correspondam aos termos informados pelo usuário."""
+    def delete_matching_detailed(self, query: str) -> List[str]:
+        """
+        Remove as memórias que contenham **todos** os termos e devolve o texto delas.
+
+        Devolver o conteúdo (e não só a contagem) é o que permite a Aurora dizer
+        *o que* apagou — sem isso, uma frase que casou com o fato errado ficaria
+        invisível para o usuário.
+        """
         if not os.path.exists(self._db_path):
-            return 0
+            return []
         keywords = _extract_keywords(query)
         if not keywords:
-            return 0
+            return []
 
         self._ensure_schema()
         with self._lock:
             conn = self._get_connection()
             try:
-                rows = conn.execute("SELECT id, content_norm FROM memories").fetchall()
-                ids_to_delete = [
-                    int(r["id"])
-                    for r in rows
-                    if all(kw in r["content_norm"] for kw in keywords)
+                rows = conn.execute("SELECT id, content, content_norm FROM memories").fetchall()
+                alvos = [
+                    r for r in rows if all(kw in r["content_norm"] for kw in keywords)
                 ]
-                if not ids_to_delete:
-                    return 0
+                if not alvos:
+                    return []
 
+                ids_to_delete = [int(r["id"]) for r in alvos]
                 placeholders = ",".join("?" for _ in ids_to_delete)
                 conn.execute(f"DELETE FROM memories WHERE id IN ({placeholders})", ids_to_delete)
                 if self._fts_available:
@@ -348,9 +353,13 @@ class MemoryStore:
                     )
                 conn.commit()
                 logger.info(f"{len(ids_to_delete)} memória(s) removida(s) para '{query}'.")
-                return len(ids_to_delete)
+                return [str(r["content"]) for r in alvos]
             finally:
                 conn.close()
+
+    def delete_matching(self, query: str) -> int:
+        """Remove memórias que correspondam aos termos informados pelo usuário."""
+        return len(self.delete_matching_detailed(query))
 
     def search(self, query: str, top_k: Optional[int] = None) -> List[str]:
         """
@@ -441,6 +450,74 @@ class MemoryStore:
 memory_store = MemoryStore()
 
 
+# Separadores que dividem um pedido de esquecimento em vários alvos:
+#   "esquece o aniversário da Maria **e** o telefone do João"
+#   "apaga da memória o remédio do coração **;** o telefone do eletricista"
+# O "e" só separa quando vem seguido de artigo, para não picar um fato único
+# ("o bolo é de chocolate e morango") em dois.
+_RE_FORGET_SPLIT = re.compile(
+    r"\s*(?:[,;]|\s+e\s+tamb[ée]m\s+|\s+e\s+(?=(?:o|a|os|as|aquele|aquela)\s))\s*",
+    re.IGNORECASE,
+)
+
+# Um alvo com menos que isto não é alvo: é sobra da separação.
+_MIN_FORGET_TARGET = 3
+
+
+def _forget_targets(termo: str) -> List[str]:
+    """
+    Divide o texto do pedido em alvos plausíveis.
+
+    Devolve lista de um item quando não há separador — o caso normal continua igual ao
+    de antes, e a divisão só entra em cena quando a frase realmente lista coisas.
+    """
+    limpo = (termo or "").strip().rstrip(".!?")
+    if not limpo:
+        return []
+    partes = [p.strip(" .!?") for p in _RE_FORGET_SPLIT.split(limpo)]
+    alvos = [p for p in partes if len(p) >= _MIN_FORGET_TARGET]
+    return alvos or ([limpo] if limpo else [])
+
+
+def _frase_esquecimento(removidos: List[str], falhas: List[str]) -> str:
+    """
+    Fala honesta do que saiu e do que não foi encontrado.
+
+    O aviso antigo era sempre "apaguei essa informação" no singular, mesmo quando três
+    memórias caíram na mesma frase ou quando nada casou.
+    """
+    if not removidos and not falhas:
+        return "Olha, procurei aqui e não achei nenhuma memória salva com esses termos."
+
+    def _citados(itens: List[str]) -> str:
+        mostrados = itens[:3]
+        texto = _juntar_falas(mostrados)
+        if len(itens) > len(mostrados):
+            texto += f" e mais {len(itens) - len(mostrados)}"
+        return texto
+
+    if removidos and not falhas:
+        if len(removidos) == 1:
+            return f"Prontinho, apaguei da memória: {removidos[0]}."
+        return f"Prontinho, apaguei {len(removidos)} informações da memória: {_citados(removidos)}."
+
+    if removidos and falhas:
+        return (
+            f"Apaguei {_citados(removidos)}, mas não achei nada sobre {_citados(falhas)}."
+        )
+
+    return "Olha, procurei aqui e não achei nenhuma memória salva com esses termos."
+
+
+def _juntar_falas(itens: List[str]) -> str:
+    """'a', 'a e b', 'a, b e c' — sem depender de módulo de voz."""
+    if not itens:
+        return ""
+    if len(itens) == 1:
+        return itens[0]
+    return ", ".join(itens[:-1]) + " e " + itens[-1]
+
+
 def handle_memory_command_local(
     mensagem: str,
     store: Optional[MemoryStore] = None,
@@ -464,14 +541,26 @@ def handle_memory_command_local(
                 target_store.add_memory(fato)
                 return f"Pode deixar, já guardei na memória: {fato}."
 
-    # 2. Esquecer / apagar memória
+    # 2. Esquecer / apagar memória (um ou vários alvos na mesma frase)
     m_forget = _RE_MEMORY_FORGET.match(texto)
     if m_forget:
         termo = m_forget.group(1).strip().rstrip(".!?")
-        removidos = target_store.delete_matching(termo)
-        if removidos > 0:
-            return "Prontinho, apaguei essa informação da minha memória."
-        return "Olha, procurei aqui e não achei nenhuma memória salva com esses termos."
+        alvos = _forget_targets(termo)
+
+        # Primeiro a frase inteira: se ela casa com algo, era um fato só com "e" no meio
+        # ("o bolo é de chocolate e morango"). Só então tentamos separar os alvos.
+        removidos = target_store.delete_matching_detailed(termo) if termo else []
+        if not removidos and len(alvos) > 1:
+            falhas: List[str] = []
+            for alvo in alvos:
+                achados = target_store.delete_matching_detailed(alvo)
+                if achados:
+                    removidos.extend(achados)
+                else:
+                    falhas.append(alvo)
+            return _frase_esquecimento(removidos, falhas)
+
+        return _frase_esquecimento(removidos, [])
 
     # 3. Listar memórias salvas
     if _RE_MEMORY_LIST.search(texto):

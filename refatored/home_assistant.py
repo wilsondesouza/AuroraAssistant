@@ -3,6 +3,8 @@ import json
 import time
 import logging
 import os
+import random
+import threading
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
 from typing import Dict, Any, Optional, Tuple, List
@@ -718,6 +720,97 @@ def _trust_failure(exc):
     return 'Não consegui validar a conexão TLS com o Home Assistant. Confira a CA e o nome do servidor no Orange Pi.'
 
 
+# ==========================================
+# FRASES DE RESPOSTA DA CASA (com variação)
+# ==========================================
+#
+# Sempre a mesma frase vira ruído: depois da terceira vez o cérebro para de ouvir
+# "Comando executado com sucesso" do mesmo jeito que para de ouvir o próprio nome.
+# Cada família tem variantes de tamanho e tom parecidos, e nunca repetimos a anterior
+# da mesma família — variação de verdade, não sorteio que pode cair duas vezes igual.
+
+_frases_lock = threading.Lock()
+_ultima_frase: Dict[str, str] = {}
+
+
+def frase_variada(chave: str, opcoes: Tuple[str, ...]) -> str:
+    """
+    Escolhe uma variante de `opcoes` para a família `chave`.
+
+    Evita repetir a última escolhida da mesma família; com uma opção só, devolve ela.
+    """
+    if not opcoes:
+        return ""
+    if len(opcoes) == 1:
+        return opcoes[0]
+    with _frases_lock:
+        anterior = _ultima_frase.get(chave)
+        candidatas = tuple(f for f in opcoes if f != anterior) or opcoes
+        escolhida = random.choice(candidatas)
+        _ultima_frase[chave] = escolhida
+        return escolhida
+
+
+FRASES_SUCESSO = (
+    "Feito.",
+    "Pronto, já executei.",
+    "Tá feito.",
+    "Comando enviado para a casa.",
+    "Ok, feito.",
+    "Beleza, já mandei.",
+)
+
+FRASES_SUCESSO_LOTE = (
+    "Todos os {n} comandos foram executados com sucesso.",
+    "Feito: os {n} comandos foram executados.",
+    "Pronto, executei os {n} comandos que você pediu.",
+    "Tá tudo feito — os {n} comandos foram executados.",
+    "Beleza, os {n} comandos rodaram sem erro.",
+)
+
+FRASES_ERRO_HA = {
+    "unknown_device": (
+        "Não achei esse dispositivo no registro da casa.",
+        "Esse dispositivo não está cadastrado aqui.",
+        "Não conheço esse aparelho — ele está no registro do Home Assistant?",
+        "Hmm, não encontrei esse dispositivo.",
+    ),
+    "action_not_allowed": (
+        "Essa ação não é permitida para esse dispositivo.",
+        "Não posso fazer isso com esse aparelho.",
+        "Esse comando não vale para esse dispositivo.",
+    ),
+    "negation_detected": (
+        "Deixei de lado: a frase tinha uma negação.",
+        "Não executei, porque o pedido veio negado.",
+        "Melhor não mexer nisso — entendi como negação.",
+    ),
+    "invalid_json": (
+        "Não consegui entender o pedido.",
+        "O comando chegou num formato que eu não sei ler.",
+        "Não deu para interpretar esse comando.",
+    ),
+    "no_response": (
+        "O serviço de automação não respondeu.",
+        "Ninguém respondeu do lado do Home Assistant.",
+        "Fiquei sem resposta do serviço de automação.",
+    ),
+}
+
+FRASES_FALHA_HA = (
+    "O Home Assistant devolveu erro ao executar a ação.",
+    "O Home Assistant recusou a ação.",
+    "Deu erro do lado do Home Assistant.",
+    "A casa respondeu com erro.",
+)
+
+FRASES_ERRO_DESCONHECIDO = (
+    "Erro ao processar comando.",
+    "Deu problema ao preparar esse comando.",
+    "Não consegui preparar esse comando.",
+)
+
+
 def executar_comando_ha(comando: Dict[str, Any]) -> Tuple[bool, str]:
     """
     Envia o comando resolvido para a REST API do Home Assistant.
@@ -725,14 +818,10 @@ def executar_comando_ha(comando: Dict[str, Any]) -> Tuple[bool, str]:
     """
     if "error" in comando:
         erro = comando["error"]
-        mensagens_erro = {
-            "unknown_device": "Dispositivo não encontrado no registro.",
-            "action_not_allowed": "Ação não permitida para esse dispositivo.",
-            "negation_detected": "Comando cancelado por conter negação.",
-            "invalid_json": "Não foi possível interpretar o comando.",
-            "no_response": "Sem resposta do serviço de automação."
-        }
-        return False, mensagens_erro.get(erro, "Erro ao processar comando.")
+        opcoes = FRASES_ERRO_HA.get(erro)
+        if opcoes:
+            return False, frase_variada(f"erro:{erro}", opcoes)
+        return False, frase_variada("erro:desconhecido", FRASES_ERRO_DESCONHECIDO)
 
     domain = comando["domain"]
     service = comando["service"]
@@ -761,10 +850,10 @@ def executar_comando_ha(comando: Dict[str, Any]) -> Tuple[bool, str]:
         logger.debug(f"Resposta HA: HTTP {resp.status_code}")
 
         if resp.status_code in (200, 201, 204):
-            return True, "Comando executado com sucesso."
+            return True, frase_variada("sucesso", FRASES_SUCESSO)
         else:
             logger.error(f"Erro HA: status={resp.status_code}, corpo={sanitize_for_log(resp.text[:300])}")
-            return False, "O Home Assistant retornou um erro ao executar a ação."
+            return False, frase_variada("falha_http", FRASES_FALHA_HA)
     except (HAConfigError, requests.exceptions.SSLError) as e:
         return False, _trust_failure(e)
     except requests.exceptions.Timeout:
@@ -820,7 +909,7 @@ def executar_lote_ha(
             erros.append(msg)
 
     if sucessos == len(comandos):
-        return True, f"Todos os {sucessos} comandos foram executados com sucesso.", ultimo_target
+        return True, frase_variada("sucesso_lote", FRASES_SUCESSO_LOTE).format(n=sucessos), ultimo_target
     if sucessos > 0:
         return (
             True,

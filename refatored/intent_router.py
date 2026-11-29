@@ -31,6 +31,8 @@ from refatored.home_assistant import (
     resolver_comando,
     resolver_lista_comandos,
     executar_comando_ha,
+    frase_variada,
+    FRASES_SUCESSO_LOTE,
 )
 from refatored.music import music_player, parse_music_local
 from refatored.audio_manager import handle_audio_command_local
@@ -346,8 +348,11 @@ class IntentRouter:
             else:
                 ultimo_erro = msg
 
+        # Esta é a mensagem que o usuário **realmente ouve** quando pede várias ações: o
+        # `executar_lote_ha` do home_assistant não é chamado por ninguém no fluxo da voz.
+        # A frase vem da mesma família de variantes, para não repetir sempre a mesma.
         if sucessos == len(comandos):
-            return True, f"Todos os {sucessos} comandos foram executados com sucesso."
+            return True, frase_variada("sucesso_lote", FRASES_SUCESSO_LOTE).format(n=sucessos)
         if sucessos > 0:
             return False, f"Executei {sucessos} de {len(comandos)} comandos. {ultimo_erro}"
         return False, ultimo_erro

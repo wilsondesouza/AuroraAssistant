@@ -23,7 +23,8 @@ def answer(chat_id: str, texto: str) -> Optional[str]:
     """
     Resposta para uma mensagem livre: manda o texto (e o áudio, quando pedido).
 
-    Devolve sempre None — a entrega acontece aqui, para o texto chegar antes do áudio.
+    Devolve sempre None — a entrega acontece aqui, porque a forma (texto ou só áudio)
+    depende da configuração do chat.
     Resposta vazia (`SilentOk`, como "para" de parar de falar) não vira mensagem: um
     balão em branco no celular é pior do que o silêncio.
     """
@@ -48,15 +49,20 @@ def answer(chat_id: str, texto: str) -> Optional[str]:
                      (resultado or {}).get("intent"))
         return None
 
-    # A resposta sai daqui, e não pelo retorno do passo, por causa da ordem no
-    # histórico do Telegram: texto primeiro, áudio depois. Devolvendo a string, o
-    # chamador mandaria o texto só no fim e o balão de voz apareceria antes.
+    # A resposta sai daqui, em vez de voltar como string, porque a forma de entrega
+    # depende do canal: com áudio ligado o texto é só registro no log.
+    em_audio = telegram_voice.wants_audio(chat_id, frase)
+
+    if em_audio:
+        logger.info("Resposta em áudio (chat %s): %s", chat_id, resposta[:500])
+        if telegram_voice.speak_reply(chat_id, resposta):
+            return None
+        # Áudio fora do ar, TTS sem cota, arquivo grande: o usuário não pode ficar sem
+        # resposta, então cai para o texto — que já está no log de qualquer forma.
+        logger.warning("Áudio não saiu; mandando a resposta em texto (chat %s).", chat_id)
+
     if not telegram_bot.send_message(chat_id, resposta):
         logger.warning("Não consegui responder o chat %s.", chat_id)
-
-    # O áudio é conforto, não garantia: falha aqui não afeta o texto já entregue.
-    if telegram_voice.wants_audio(chat_id, frase):
-        telegram_voice.speak_reply(chat_id, resposta)
 
     return None
 

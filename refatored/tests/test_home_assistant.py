@@ -1,4 +1,8 @@
 import unittest
+from unittest.mock import Mock, patch
+
+from refatored import home_assistant as ha
+from refatored import intent_router
 from refatored.home_assistant import (
     resolver_comando,
     DEVICE_REGISTRY,
@@ -98,6 +102,89 @@ class TestHomeAssistant(unittest.TestCase):
         self.assertEqual(comando.get("domain"), "automation")
         self.assertEqual(comando.get("service"), "trigger")
         self.assertEqual(comando.get("entity_id"), "automation.samsung_tv_youtube")
+
+
+class VariedadeDeFrasesTests(unittest.TestCase):
+    """Frases de resposta variam — ouvir a mesma coisa 40 vezes cansa o ouvido."""
+
+    def test_variantes_nunca_repetem_a_anterior(self):
+        sequencia = [ha.frase_variada("teste-variacao", ("A", "B", "C")) for _ in range(40)]
+        self.assertTrue(set(sequencia) <= {"A", "B", "C"})
+        repetidas = sum(1 for a, b in zip(sequencia, sequencia[1:]) if a == b)
+        self.assertEqual(repetidas, 0)
+        # Com três opções e sem repetição imediata, todas aparecem.
+        self.assertEqual(set(sequencia), {"A", "B", "C"})
+
+    def test_variantes_de_familias_diferentes_sao_independentes(self):
+        self.assertIn(ha.frase_variada("familia-1", ("A", "B")), ("A", "B"))
+        self.assertIn(ha.frase_variada("familia-2", ("A", "B")), ("A", "B"))
+
+    def test_opcao_unica_devolve_ela_mesma(self):
+        for _ in range(5):
+            self.assertEqual(ha.frase_variada("unica", ("Sozinha.",)), "Sozinha.")
+
+    def test_lista_vazia_nao_quebra(self):
+        self.assertEqual(ha.frase_variada("vazia", ()), "")
+
+    def test_sucesso_http_usa_a_familia_de_frases(self):
+        resposta = Mock(status_code=200, text="")
+        with patch.object(ha.requests, "post", return_value=resposta):
+            vistas = set()
+            for _ in range(20):
+                ok, msg = ha.executar_comando_ha(
+                    {"domain": "light", "service": "turn_on", "entity_id": "light.sala"}
+                )
+                self.assertTrue(ok)
+                vistas.add(msg)
+        self.assertTrue(vistas <= set(ha.FRASES_SUCESSO))
+        self.assertGreater(len(vistas), 1)
+
+    def test_cada_erro_conhecido_tem_suas_variantes(self):
+        for erro, esperadas in ha.FRASES_ERRO_HA.items():
+            for _ in range(6):
+                ok, msg = ha.executar_comando_ha({"error": erro})
+                self.assertFalse(ok)
+                self.assertIn(msg, esperadas)
+
+    def test_erro_desconhecido_tem_fallback(self):
+        ok, msg = ha.executar_comando_ha({"error": "coisa_nova"})
+        self.assertFalse(ok)
+        self.assertIn(msg, ha.FRASES_ERRO_DESCONHECIDO)
+
+    def test_lote_completo_usa_a_familia_do_lote(self):
+        comandos = [
+            {"domain": "light", "service": "turn_on", "entity_id": "light.a", "target_name": "a"},
+            {"domain": "light", "service": "turn_off", "entity_id": "light.b", "target_name": "b"},
+        ]
+        with patch.object(ha, "executar_comando_ha", return_value=(True, "ok")):
+            vistas = set()
+            for _ in range(12):
+                ok, msg, ultimo = ha.executar_lote_ha(comandos)
+                self.assertTrue(ok)
+                self.assertEqual(ultimo, "b")
+                vistas.add(msg)
+        esperadas = {frase.format(n=2) for frase in ha.FRASES_SUCESSO_LOTE}
+        self.assertTrue(vistas <= esperadas)
+        self.assertGreater(len(vistas), 1)
+
+    def test_intent_router_usa_a_mesma_familia_no_lote(self):
+        # O fluxo da voz não passa por `executar_lote_ha`; a mensagem ouvida sai daqui.
+        router = intent_router.IntentRouter()
+        comandos = [
+            {"domain": "light", "service": "turn_on", "entity_id": "light.a", "target_name": "a"},
+            {"domain": "light", "service": "turn_on", "entity_id": "light.b", "target_name": "b"},
+        ]
+        with patch.object(intent_router, "executar_comando_ha", return_value=(True, "ok")), patch.object(
+            intent_router.conversation_memory, "record_ha_target"
+        ):
+            vistas = set()
+            for _ in range(12):
+                ok, msg = router._executar_comandos_ha_validados(comandos)
+                self.assertTrue(ok)
+                vistas.add(msg)
+        esperadas = {frase.format(n=2) for frase in ha.FRASES_SUCESSO_LOTE}
+        self.assertTrue(vistas <= esperadas)
+        self.assertGreater(len(vistas), 1)
 
 
 if __name__ == "__main__":

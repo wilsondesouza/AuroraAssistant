@@ -50,6 +50,19 @@ POLL_TIMEOUT = _POLL_TIMEOUT_ENV
 MAX_MSG_CHARS = max(200, min(4000, int(os.getenv("TELEGRAM_MAX_MSG_CHARS", "3800"))))
 API_BASE = (os.getenv("TELEGRAM_API_BASE") or "https://api.telegram.org").rstrip("/")
 MAX_SEND_ATTEMPTS = max(1, int(os.getenv("TELEGRAM_SEND_ATTEMPTS", "3")))
+
+# Tipos aceitos pelo Telegram no envio de áudio. A extensão que o TTS devolver decide
+# o método e o `Content-Type`; o que não está aqui cai em application/octet-stream.
+MIME_BY_EXT = {
+    ".ogg": "audio/ogg",
+    ".oga": "audio/ogg",
+    ".opus": "audio/ogg",
+    ".mp3": "audio/mpeg",
+    ".m4a": "audio/mp4",
+    ".wav": "audio/wav",
+    ".flac": "audio/flac",
+    ".aac": "audio/aac",
+}
 ERROR_BACKOFF_SECONDS = 5.0
 
 Handler = Callable[[str, str, Dict[str, Any]], Optional[str]]
@@ -263,6 +276,89 @@ def send_message(
         if _api("sendMessage", payload) is None:
             return False
     return True
+
+
+def _api_multipart(method: str, campos: Dict[str, Any], arquivo: str,
+                   conteudo: bytes, mime: str,
+                   timeout: float = 60.0) -> Optional[Dict[str, Any]]:
+    """
+    Chama um método que exige `multipart/form-data` (sendVoice/sendAudio).
+
+    `_api` só manda JSON, então este caminho é separado de propósito: misturar os dois
+    num único helper deixaria o envio de texto mais frágil sem ganho nenhum. Sem
+    biblioteca nova — `requests` já é dependência do projeto.
+    """
+    if not TELEGRAM_ENABLED or not BOT_TOKEN:
+        logger.debug("Telegram desabilitado; chamada a %s ignorada.", method)
+        return None
+    sessao = _get_session()
+    if sessao is None:
+        logger.warning("Biblioteca 'requests' indisponível; envio de áudio ignorado.")
+        return None
+
+    url = f"{API_BASE}/bot{BOT_TOKEN}/{method}"
+    try:
+        resposta = sessao.post(
+            url,
+            data={chave: str(valor) for chave, valor in campos.items()},
+            files={"voice" if method == "sendVoice" else "audio": (arquivo, conteudo, mime)},
+            timeout=timeout,
+        )
+    except Exception as exc:
+        logger.warning("Telegram %s falhou (%s).", method, _sanitize_error(exc))
+        return None
+
+    try:
+        corpo = resposta.json()
+    except ValueError:
+        logger.warning("Telegram %s devolveu corpo não-JSON (HTTP %s).", method, resposta.status_code)
+        return None
+
+    if resposta.status_code == 200 and corpo.get("ok"):
+        return corpo.get("result")
+
+    logger.warning(
+        "Telegram %s rejeitado (HTTP %s): %s",
+        method,
+        resposta.status_code,
+        sanitize_for_log(str(corpo.get("description", "")))[:200],
+    )
+    return None
+
+
+def send_voice(
+    chat_id: Any,
+    audio: bytes,
+    ext: str = ".ogg",
+    caption: str = "",
+    as_audio: bool = False,
+) -> bool:
+    """
+    Envia áudio sintetizado. `as_audio=True` usa `sendAudio` (arquivo), senão `sendVoice`.
+
+    O Telegram só mostra o balão de voz nativo para OGG/OPUS; MP3 vai como áudio, que
+    toca normalmente no celular. A escolha é por extensão, então um TTS que devolva MP3
+    continua funcionando em vez de virar erro.
+    """
+    if not is_allowed(chat_id):
+        logger.warning("Envio bloqueado: chat %s não está na allowlist.", _mask(chat_id))
+        return False
+
+    if not audio:
+        return False
+
+    extensao = (ext or ".ogg").strip()
+    if not extensao.startswith("."):
+        extensao = "." + extensao
+    mime = MIME_BY_EXT.get(extensao.lower(), "application/octet-stream")
+    nativo = extensao.lower() in (".ogg", ".oga", ".opus")
+    metodo = "sendVoice" if (nativo and not as_audio) else "sendAudio"
+
+    campos: Dict[str, Any] = {"chat_id": str(chat_id)}
+    if caption:
+        campos["caption"] = caption[:1024]
+
+    return _api_multipart(metodo, campos, f"aurora{extensao}", audio, mime) is not None
 
 
 def answer_callback(callback_id: str, text: str = "") -> bool:

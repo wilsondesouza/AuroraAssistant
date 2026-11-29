@@ -2,6 +2,7 @@ import json
 import os
 import re
 import logging
+import threading
 from datetime import datetime
 from typing import Optional, Dict, Any, List, Tuple
 
@@ -235,6 +236,75 @@ def extrair_intencao_ha_llm(mensagem: str) -> Dict[str, Any]:
 # ROTEADOR DE INTENÇÃO E ORQUESTRADOR
 # ==========================================
 
+# ==========================================
+# MODO TEXTO (F4.3)
+# ==========================================
+#
+# O mesmo roteador atende a voz da casa e o Telegram. No Telegram a resposta não pode
+# sair pelo alto-falante — quem mandou a mensagem está longe de casa. Em vez de
+# duplicar os ~50 pontos de fala, o processamento de um turno de texto roda num
+# contexto que troca fala/bipe por silêncio. `threading.local` de propósito: o turno
+# de voz, em outra thread, continua falando normalmente.
+
+_estado_turno = threading.local()
+
+
+class _ModoTexto:
+    """Contexto que silencia a casa durante um turno que veio por texto."""
+
+    def __enter__(self):
+        self._anterior = getattr(_estado_turno, "texto", False)
+        _estado_turno.texto = True
+        return self
+
+    def __exit__(self, *_exc):
+        _estado_turno.texto = self._anterior
+        return False
+
+
+def modo_texto() -> _ModoTexto:
+    """`with modo_texto():` — a resposta volta no `message`, não pelo alto-falante."""
+    return _ModoTexto()
+
+
+def em_modo_texto() -> bool:
+    return bool(getattr(_estado_turno, "texto", False))
+
+
+def _falar_texto(texto: str) -> None:
+    if em_modo_texto():
+        logger.debug("Turno de texto: casa em silêncio (%s).", (texto or "")[:40])
+        return
+    falar(texto)
+
+
+def _falar_stream_texto(frases) -> str:
+    """
+    Fala frase a frase e devolve o texto completo — o mesmo contrato de `falar_em_stream`.
+
+    No modo texto não há áudio, mas o texto precisa voltar: quem chamou depende dele para
+    responder. (Esquecer o retorno fazia a conversa do Telegram virar "não consegui
+    responder agora".)
+    """
+    if em_modo_texto():
+        juncao = " ".join(trecho.strip() for trecho in frases if trecho and trecho.strip())
+        logger.debug("Turno de texto: sem streaming TTS (%s).", juncao[:40])
+        return juncao
+    return falar_em_stream(frases)
+
+
+def _confirmar() -> None:
+    if em_modo_texto():
+        return
+    play_confirmation()
+
+
+def _reportar_erro() -> None:
+    if em_modo_texto():
+        return
+    play_error()
+
+
 class IntentRouter:
     """
     Roteador central da Aurora Assistant:
@@ -308,7 +378,7 @@ class IntentRouter:
         # 0. Encerramento natural no modo de conversa contínua ("Não, obrigado!", "Só isso")
         if is_followup and is_dismissal_phrase(mensagem):
             despedida = "Beleza! Qualquer coisa é só me chamar."
-            falar(despedida)
+            _falar_texto(despedida)
             conversation_memory.add_turn(mensagem, despedida)
             return {
                 "intent": "followup_end",
@@ -328,7 +398,7 @@ class IntentRouter:
         resp_cozinha = parse_kitchen_local(mensagem)
         if resp_cozinha:
             logger.info("Intenção local detectada: MODO COZINHA")
-            falar(resp_cozinha)
+            _falar_texto(resp_cozinha)
             conversation_memory.add_turn(mensagem, resp_cozinha)
             return {
                 "intent": "kitchen",
@@ -340,7 +410,7 @@ class IntentRouter:
         resp_conversao = parse_conversion_local(mensagem)
         if resp_conversao:
             logger.info("Intenção local detectada: CONVERSÃO CULINÁRIA")
-            falar(resp_conversao)
+            _falar_texto(resp_conversao)
             conversation_memory.add_turn(mensagem, resp_conversao)
             return {
                 "intent": "conversion",
@@ -354,7 +424,7 @@ class IntentRouter:
         resp_avisos = parse_proactive_local(mensagem)
         if resp_avisos:
             logger.info("Intenção local detectada: AVISOS PROATIVOS")
-            falar(resp_avisos)
+            _falar_texto(resp_avisos)
             conversation_memory.add_turn(mensagem, resp_avisos)
             return {
                 "intent": "proactive",
@@ -369,7 +439,7 @@ class IntentRouter:
         resp_insights = parse_insights_local(mensagem)
         if resp_insights:
             logger.info("Intenção local detectada: INSIGHTS DA CASA")
-            falar(resp_insights)
+            _falar_texto(resp_insights)
             conversation_memory.add_turn(mensagem, resp_insights)
             return {
                 "intent": "insights",
@@ -382,8 +452,8 @@ class IntentRouter:
         resp_hora = get_time_response(mensagem)
         if resp_hora:
             logger.info("Intenção local detectada: HORA")
-            play_confirmation()
-            falar(resp_hora)
+            _confirmar()
+            _falar_texto(resp_hora)
             conversation_memory.add_turn(mensagem, resp_hora)
             return {
                 "intent": "time",
@@ -396,8 +466,8 @@ class IntentRouter:
         resp_clima = get_weather_response(mensagem)
         if resp_clima:
             logger.info("Intenção local detectada: CLIMA")
-            play_confirmation()
-            falar(resp_clima)
+            _confirmar()
+            _falar_texto(resp_clima)
             conversation_memory.add_turn(mensagem, resp_clima)
             return {
                 "intent": "weather",
@@ -420,8 +490,8 @@ class IntentRouter:
                     "expect_followup": False,
                 }
             logger.info("Intenção local detectada: ÁUDIO (volume/modo noturno)")
-            play_confirmation()
-            falar(resp_audio)
+            _confirmar()
+            _falar_texto(resp_audio)
             conversation_memory.add_turn(mensagem, resp_audio)
             return {
                 "intent": "audio_control",
@@ -436,7 +506,7 @@ class IntentRouter:
         resp_rotina = parse_routines_local(mensagem)
         if resp_rotina:
             logger.info("Intenção local detectada: ROTINA")
-            falar(resp_rotina)
+            _falar_texto(resp_rotina)
             conversation_memory.add_turn(mensagem, resp_rotina)
             return {
                 "intent": "routine",
@@ -452,8 +522,8 @@ class IntentRouter:
         resp_lembrete = parse_reminders_local(mensagem)
         if resp_lembrete:
             logger.info("Intenção local detectada: LEMBRETE")
-            play_confirmation()
-            falar(resp_lembrete)
+            _confirmar()
+            _falar_texto(resp_lembrete)
             conversation_memory.add_turn(mensagem, resp_lembrete)
             return {
                 "intent": "reminder",
@@ -467,8 +537,8 @@ class IntentRouter:
         resp_timer = parse_timer_local(mensagem)
         if resp_timer:
             logger.info("Intenção local detectada: TIMER")
-            play_confirmation()
-            falar(resp_timer)
+            _confirmar()
+            _falar_texto(resp_timer)
             conversation_memory.add_turn(mensagem, resp_timer)
             return {
                 "intent": "timer",
@@ -482,8 +552,8 @@ class IntentRouter:
         resp_recado = parse_family_local(mensagem)
         if resp_recado:
             logger.info("Intenção local detectada: RECADO/ANÚNCIO")
-            play_confirmation()
-            falar(resp_recado)
+            _confirmar()
+            _falar_texto(resp_recado)
             conversation_memory.add_turn(mensagem, resp_recado)
             return {
                 "intent": "family_message",
@@ -496,8 +566,8 @@ class IntentRouter:
         resp_memoria = handle_memory_command_local(mensagem)
         if resp_memoria:
             logger.info("Intenção local detectada: MEMÓRIA DA CASA")
-            play_confirmation()
-            falar(resp_memoria)
+            _confirmar()
+            _falar_texto(resp_memoria)
             conversation_memory.add_turn(mensagem, resp_memoria)
             return {
                 "intent": "memory",
@@ -510,8 +580,8 @@ class IntentRouter:
         resp_listas = parse_lists_local(mensagem)
         if resp_listas:
             logger.info("Intenção local detectada: LISTAS")
-            play_confirmation()
-            falar(resp_listas)
+            _confirmar()
+            _falar_texto(resp_listas)
             conversation_memory.add_turn(mensagem, resp_listas)
             return {
                 "intent": "lists",
@@ -524,8 +594,8 @@ class IntentRouter:
         resp_musica_info = parse_music_query_local(mensagem)
         if resp_musica_info:
             logger.info("Intenção local detectada: CONSULTA MÚSICA ATUAL")
-            play_confirmation()
-            falar(resp_musica_info)
+            _confirmar()
+            _falar_texto(resp_musica_info)
             conversation_memory.add_turn(mensagem, resp_musica_info)
             return {
                 "intent": "music_info",
@@ -538,8 +608,8 @@ class IntentRouter:
         resp_estado_ha = parse_ha_state_query_local(mensagem)
         if resp_estado_ha:
             logger.info("Intenção local detectada: CONSULTA ESTADO HA")
-            play_confirmation()
-            falar(resp_estado_ha)
+            _confirmar()
+            _falar_texto(resp_estado_ha)
             conversation_memory.add_turn(mensagem, resp_estado_ha)
             return {
                 "intent": "home_assistant_state",
@@ -563,7 +633,7 @@ class IntentRouter:
         if intencoes_ha_locais:
             primeira = intencoes_ha_locais[0]
             if "error" in primeira:
-                play_error()
+                _reportar_erro()
                 return {
                     "intent": "home_assistant_local",
                     "success": False,
@@ -578,10 +648,10 @@ class IntentRouter:
             comandos = [resolver_comando(item) for item in intencoes_ha_locais]
             sucesso, msg_ha = self._executar_comandos_ha_validados(comandos)
             if sucesso:
-                play_confirmation()
+                _confirmar()
             else:
-                play_error()
-                falar(msg_ha)
+                _reportar_erro()
+                _falar_texto(msg_ha)
             return {
                 "intent": "home_assistant_local",
                 "success": sucesso,
@@ -605,9 +675,9 @@ class IntentRouter:
 
         if modo is None:
             logger.warning("Classificador remoto indisponível.")
-            play_error()
+            _reportar_erro()
             msg_erro = "Desculpe, estou com dificuldades de conexão aos servidores no momento."
-            falar(msg_erro)
+            _falar_texto(msg_erro)
             return {
                 "intent": "classifier_unavailable",
                 "success": False,
@@ -636,10 +706,10 @@ class IntentRouter:
 
             sucesso, msg_ha = self._executar_comandos_ha_validados(comandos)
             if sucesso:
-                play_confirmation()
+                _confirmar()
             else:
-                play_error()
-                falar(msg_ha)
+                _reportar_erro()
+                _falar_texto(msg_ha)
             return {
                 "intent": "home_assistant_llm",
                 "success": sucesso,
@@ -723,7 +793,7 @@ class IntentRouter:
         if chamar_modelo is not _DEFAULT_CHAMAR_MODELO:
             resposta = chamar_modelo(MODEL_CONVERSA, PROMPT_CONVERSA, mensagem)
             if resposta:
-                falar(resposta)
+                _falar_texto(resposta)
                 conversation_memory.add_turn(mensagem, resposta)
                 return {
                     "intent": "conversation",
@@ -800,7 +870,7 @@ class IntentRouter:
 
             if resposta:
                 logger.info(f"Resposta IA (com suporte a tools/web): '{resposta[:80]}...'")
-                falar(resposta)
+                _falar_texto(resposta)
                 conversation_memory.add_turn(mensagem, resposta)
                 return {
                     "intent": "conversation",
@@ -828,7 +898,7 @@ class IntentRouter:
                 messages=messages,
             )
             resposta_stream = (''.join(frases_iter).strip() if current_turn.get() is not None
-                               else falar_em_stream(frases_iter))
+                               else _falar_stream_texto(frases_iter))
             if resposta_stream:
                 logger.info(f"Resposta IA transmitida em stream: '{resposta_stream[:80]}...'")
                 conversation_memory.add_turn(mensagem, resposta_stream)
@@ -849,7 +919,7 @@ class IntentRouter:
         )
         if resposta:
             logger.info(f"Resposta IA gerada: '{resposta[:80]}...'")
-            falar(resposta)
+            _falar_texto(resposta)
             conversation_memory.add_turn(mensagem, resposta)
             return {
                 "intent": "conversation",
@@ -861,9 +931,9 @@ class IntentRouter:
 
     @staticmethod
     def _falha_conversa() -> Dict[str, Any]:
-        play_error()
+        _reportar_erro()
         msg_erro = "Não consegui responder agora."
-        falar(msg_erro)
+        _falar_texto(msg_erro)
         return {
             "intent": "conversation",
             "success": False,
@@ -875,31 +945,31 @@ class IntentRouter:
         """Executa ações de música e gerencia feedback auditivo."""
         if acao == "stop":
             msg = music_player.stop()
-            play_confirmation()
+            _confirmar()
             return {"intent": "music", "action": "stop", "success": True, "message": msg}
 
         elif acao == "next":
             sucesso, msg = music_player.next_music()
             if sucesso:
-                play_confirmation()
+                _confirmar()
             else:
-                play_error()
+                _reportar_erro()
             return {"intent": "music", "action": "next", "success": sucesso, "message": msg}
 
         elif acao == "continuous":
             sucesso, msg = music_player.start_continuous_play()
             if sucesso:
-                play_confirmation()
+                _confirmar()
             else:
-                play_error()
+                _reportar_erro()
             return {"intent": "music", "action": "continuous", "success": sucesso, "message": msg}
 
         else:  # 'play'
             sucesso, msg = music_player.play_random_music()
             if sucesso:
-                play_confirmation()
+                _confirmar()
             else:
-                play_error()
+                _reportar_erro()
             return {"intent": "music", "action": "play", "success": sucesso, "message": msg}
 
 

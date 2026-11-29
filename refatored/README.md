@@ -47,6 +47,9 @@ Com base no relatório técnico e na revisão do código original (`aurora-gpt.p
 - **Voz com dono único**: `notifier` fala adquirindo o mesmo `TURN_LOCK` do loop de voz. Se a Aurora está escutando ou respondendo, o aviso não fala por cima — cai para o Telegram.
 - **Outbox persistente**: Telegram fora do ar não perde aviso. A mensagem vai para a tabela `outbox` e é reenviada com backoff exponencial (o flush roda no ciclo do próprio polling, sem thread extra), sobrevivendo a reboot.
 - **Cooldown/dedupe** por chave (`dedupe_key`), para uma porta aberta não virar perseguição de 30 em 30 segundos.
+- **Aurora inteira pelo chat (F4.3)**: `telegram_router.py` mantém **um** handler de texto livre e uma cadeia de passos registrados por nome (confirmação de lembrete → conversa), porque o Telegram só entrega texto para um handler — a segunda feature a registrar roubaria as mensagens da primeira. Um passo devolve `None` quando não reconhece; passo que estoura é logado e ignorado.
+- **Nada de voz na casa quando a mensagem vem do celular**: `intent_router.modo_texto()` silencia fala/bipe do turno via `threading.local` (o turno de voz, em outra thread, continua falando). O mesmo `IntentRouter` da voz atende o chat — sem duplicar parser.
+- **Áudio sob demanda**: `telegram_voice.py` manda a resposta em áudio quando pedido ("manda em áudio") ou com `/voz on` (por chat, gravado em `settings`). A síntese reusa o `tts_client` da casa e `telegram_bot.send_voice` faz o POST multipart que a Bot API exige — OGG vai como `sendVoice`, MP3 como `sendAudio`. Se o TTS falhar, o texto já entregue continua valendo: áudio é conforto, não garantia.
 
 ### 6. Scheduler persistente (jobs que sobrevivem a reboot)
 
@@ -211,6 +214,9 @@ refatored/
 ├── audio_manager.py      # Volume do sistema, earcons, ducking, Modo Noturno e base do barge-in
 ├── telegram_bot.py       # Canal remoto: long polling, allowlist estrita, botões inline e envio
 ├── notifier.py           # Política única de entrega (voz / Telegram / ambos), cooldown e outbox
+├── telegram_router.py    # Texto livre do Telegram: cadeia de passos, um handler só, falha isolada
+├── telegram_assistant.py # Aurora inteira no chat: turno de texto sem falar na casa, resposta + áudio
+├── telegram_voice.py     # Áudio no Telegram: /voz on|off por chat, síntese e envio multipart
 ├── scheduler.py          # Jobs persistentes em SQLite: recorrência, misfire, retry e recuperação
 ├── lists.py              # Listas de compras/tarefas: voz, SQLite, /lista no Telegram e espelho HA
 ├── reminders.py          # Lembretes persistentes: parser pt-BR, confirmação, reavisos e escalonamento

@@ -34,7 +34,9 @@ from refatored import (
     storage,
     telegram_bot,
     telegram_router,
+    telegram_voice,
 )
+from refatored import telegram_assistant
 from refatored.domus_bridge import TURN_LOCK, running_bridge, stop_mobile_intake
 from refatored.speech_input import speech_input
 from refatored.speech_output import play_confirmation, play_error, falar
@@ -92,13 +94,17 @@ def _register_telegram_commands() -> None:
             "/recados — recados pendentes\n"
             "/rotinas — rotinas e cenas da casa\n"
             "/avisos — avisos proativos da casa (/avisos testar <regra>)\n"
+            "/voz on|off — também responder em áudio por aqui\n"
             "/insights <pergunta> — energia, tempo ligado, horário de abertura\n"
             "Modo cozinha por voz: \"vamos fazer bolo de cenoura\" e depois "
             "\"próximo\", \"repete\", \"ingredientes\", \"sair do modo cozinha\".\n"
             "/anuncia <texto> — fala na casa agora\n"
             "/ajuda — esta mensagem\n\n"
             "Avisos proativos: eu vigio sensores do Home Assistant e só falo do que importa "
-            "(\"testa o aviso da porta\" conferir a leitura)."
+            "(\"testa o aviso da porta\" conferir a leitura).\n\n"
+            "Pode escrever do jeito que você fala em casa — \"acende a luz da sala\", "
+            "\"que horas são?\", \"põe leite na lista\" — que eu respondo por aqui, sem "
+            "acender nada no alto-falante."
         )
 
     def _status(_chat_id: str, _args: str, _ctx: dict) -> str:
@@ -153,8 +159,13 @@ def _register_telegram_commands() -> None:
     # /insights (Fase 4): energia, tempo ligado e horário de abertura por texto.
     insights.register_telegram_commands()
 
-    # Texto livre (F4.3): instala o roteador DEPOIS de as features registrarem os
-    # passos — a ordem da cadeia é a ordem de registro.
+    # /voz on|off (F4.3): resposta em áudio por chat.
+    telegram_voice.register_telegram_commands()
+
+    # Texto livre (F4.3): o roteador da Aurora inteira vem por último. Instalar depois
+    # de as features registrarem os passos é o que define a ordem de prioridade —
+    # confirmação de lembrete e recados respondem antes da conversa livre.
+    telegram_assistant.register()
     telegram_router.install()
 
 

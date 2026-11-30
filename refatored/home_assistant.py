@@ -4,6 +4,7 @@ import time
 import logging
 import os
 import random
+import ssl
 import threading
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -687,8 +688,13 @@ class HAConfigError(ValueError):
     pass
 
 
-def _transport_options(*, authenticated=True):
-    """Escopo HA apenas: nunca alterar confiança de Navidrome, LLM, Web ou TTS."""
+def _validar_config_ha():
+    """
+    Valida `HA_URL` e `HA_CA_BUNDLE` uma vez, para REST e WebSocket.
+
+    Antes essa checagem vivia só dentro de `_transport_options` (REST). O WebSocket
+    ficava de fora — e era exatamente ali que o certificado self-signed quebrava.
+    """
     try:
         uri = urlsplit(HA_URL)
         _ = uri.port  # validar inclusive uma porta explícita inválida
@@ -702,6 +708,45 @@ def _transport_options(*, authenticated=True):
     if HA_CA_BUNDLE and not (os.path.isabs(HA_CA_BUNDLE) and os.path.isfile(HA_CA_BUNDLE)
                                and os.access(HA_CA_BUNDLE, os.R_OK)):
         raise HAConfigError('HA_CA_BUNDLE deve apontar para um arquivo PEM absoluto e legível pelo serviço.')
+    return uri
+
+
+def ssl_context_ha() -> Optional[ssl.SSLContext]:
+    """
+    Contexto TLS do Home Assistant — a mesma confiança do REST.
+    Devolve `None` quando o HA é `http://` (não há TLS a configurar).
+    """
+    uri = _validar_config_ha()
+    if uri.scheme == 'http':
+        return None
+
+    if not HA_CA_BUNDLE:
+        # Sem PEM: confiança do sistema (Let's Encrypt, CA interna já instalada etc.).
+        return ssl.create_default_context()
+
+    try:
+        return ssl.create_default_context(cafile=HA_CA_BUNDLE)
+    except (ssl.SSLError, OSError) as exc:
+        raise HAConfigError(
+            'HA_CA_BUNDLE existe, mas não carregou como PEM ('
+            + sanitize_for_log(str(exc))
+            + '). Use o certificado da CA que assinou o Home Assistant, não o do servidor.'
+        ) from exc
+
+
+def websocket_sslopt() -> Dict[str, Any]:
+    """
+    Opções de TLS para `websocket.create_connection` (`sslopt=`).
+
+    O `websocket-client` aceita um `SSLContext` pronto em `sslopt["context"]`
+    """
+    contexto = ssl_context_ha()
+    return {"context": contexto} if contexto is not None else {}
+
+
+def _transport_options(*, authenticated=True):
+    """Escopo HA apenas: nunca alterar confiança de Navidrome, LLM, Web ou TTS."""
+    uri = _validar_config_ha()
     options = dict(headers=HEADERS_HA if authenticated else {}, timeout=HA_TIMEOUT,
                    verify=HA_CA_BUNDLE or True, allow_redirects=False)
     if not authenticated:
@@ -1207,7 +1252,7 @@ def ws_connect(timeout: float = 10.0):
         raise HAWebSocketError("HA_URL sem host utilizável")
 
     try:
-        ws = websocket.create_connection(url, timeout=timeout)
+        ws = websocket.create_connection(url, timeout=timeout, sslopt=websocket_sslopt())
     except Exception as exc:  # noqa: BLE001
         raise HAWebSocketError(f"não conectou ({sanitize_for_log(str(exc))})") from exc
 

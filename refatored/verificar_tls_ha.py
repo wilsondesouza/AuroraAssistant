@@ -5,6 +5,12 @@ Execute da raiz do projeto, com o Python do serviço (venv):
 
     python3 -m refatored.verificar_tls_ha
 
+Existe porque uma assimetria entre os dois clientes passava batido: o REST usava
+`verify=HA_CA_BUNDLE` e o WebSocket usava a loja do sistema. Com certificado self-signed
+(ou CA própria), o REST respondia e o WebSocket caía com CERTIFICATE_VERIFY_FAILED —
+só o log de reconexão mostrava o problema.
+
+O diagnóstico não imprime token, corpo de resposta nem cabeçalhos.
 """
 import json
 import shutil
@@ -19,6 +25,10 @@ from refatored import home_assistant as ha
 def _cadeia_do_servidor() -> None:
     """
     Mostra o Subject/Issuer do certificado que o HA apresenta, **sem** validar.
+
+    Isso não envia token nenhum — só lê o certificado público do servidor. Serve para
+    responder a pergunta que sempre aparece quando o PEM está errado: "que CA eu preciso
+    exportar do Home Assistant?". O `Issuer` impresso é o que deve estar em HA_CA_BUNDLE.
     """
     if not shutil.which('openssl'):
         print('CERT  : openssl não instalado; não consigo inspecionar a cadeia do servidor.')

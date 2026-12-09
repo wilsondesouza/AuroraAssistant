@@ -845,6 +845,34 @@ def _semear_cache() -> int:
     return semeados
 
 
+def _dica_de_conexao(motivo: str) -> str:
+    """
+    Traduz os erros de conexão que já apareceram em casa para o próximo passo.
+
+    Reconectar em silêncio é o comportamento certo; reconectar para sempre sem dizer o
+    que conferir é o que faz a pessoa achar que a Aurora quebrou.
+    """
+    texto = (motivo or "").lower()
+    if "certificate_verify_failed" in texto or "certificate verify failed" in texto:
+        return (
+            "TLS: o Home Assistant usa certificado próprio (self-signed). Aponte "
+            "HA_CA_BUNDLE para o PEM da CA que assinou o HA (caminho absoluto, legível "
+            "pelo serviço) e reinicie. Diagnóstico: python3 -m refatored.verificar_tls_ha"
+        )
+    if "hostname mismatch" in texto or "doesn't match" in texto or "not valid for" in texto:
+        return (
+            "TLS: o nome em HA_URL não está no certificado (SAN). Use o mesmo nome "
+            "que está no certificado — IP fixo costuma não estar."
+        )
+    if "certificate has expired" in texto or "expired" in texto:
+        return "TLS: certificado do HA expirado. Renove e reinicie o Home Assistant."
+    if "connection refused" in texto or "errno 111" in texto:
+        return "O HA recusou a conexão: confira a porta e se o Home Assistant está no ar."
+    if "10061" in texto or "actively refused" in texto:
+        return "O HA recusou a conexão: confira a porta e se o Home Assistant está no ar."
+    return ""
+
+
 def _loop_websocket(stop: threading.Event) -> None:
     espera = 5
     while not stop.is_set():
@@ -853,7 +881,12 @@ def _loop_websocket(stop: threading.Event) -> None:
             url = home_assistant.websocket_url()
             if not url:
                 raise _ErroWebSocket("HA_URL sem host/porta utilizáveis")
-            ws = websocket.create_connection(url, timeout=75)
+            # O `websocket-client` não conhece o `verify=` do requests: sem o contexto do
+            # HA ele validaria contra a loja do sistema e um certificado self-signed
+            # derrubaria o WebSocket com CERTIFICATE_VERIFY_FAILED — mesmo com o REST ok.
+            ws = websocket.create_connection(
+                url, timeout=75, sslopt=home_assistant.websocket_sslopt()
+            )
             try:
                 _handshake(ws)
                 with _lock:
@@ -871,10 +904,16 @@ def _loop_websocket(stop: threading.Event) -> None:
                     pass
         except Exception as exc:  # noqa: BLE001 — reconexão é o caminho normal
             motivo = sanitize_for_log(str(exc)) if "sanitize_for_log" in globals() else str(exc)[:200]
+            dica = _dica_de_conexao(motivo)
             with _lock:
                 _estado["connected"] = False
                 _estado["last_error"] = motivo
-            logger.warning("WebSocket do HA caiu (%s); reconecto em %ds.", motivo, espera)
+                _estado["last_hint"] = dica
+            if dica:
+                logger.warning("WebSocket do HA caiu (%s); reconecto em %ds. %s",
+                               motivo, espera, dica)
+            else:
+                logger.warning("WebSocket do HA caiu (%s); reconecto em %ds.", motivo, espera)
         stop.wait(espera)
         espera = min(60, espera * 2)
 
@@ -989,6 +1028,7 @@ def status() -> Dict[str, Any]:
             "rules_enabled": ligadas,
             "last_tick": _estado.get("last_tick"),
             "last_error": _estado.get("last_error"),
+            "last_hint": _estado.get("last_hint"),
             "events": int(_estado.get("events") or 0),
             "rules_file": str(RULES_FILE),
         }
@@ -1001,12 +1041,15 @@ def status_line() -> str:
         return "Avisos proativos: desligados"
     resumo = f"{info['rules_enabled']} ligado(s) de {info['rules']}"
     if not info["running"]:
-        return f"Avisos proativos: {resumo}, motor parado"
-    conexao = "conectado" if info["connected"] else "sem conexão"
-    return (
-        f"Avisos proativos: {info['rules_enabled']} ligado(s) de {info['rules']}, "
-        f"{info['transport']} {conexao}"
-    )
+        linha = f"Avisos proativos: {resumo}, motor parado"
+    else:
+        conexao = "conectado" if info["connected"] else "sem conexão"
+        linha = f"Avisos proativos: {resumo}, {info['transport']} {conexao}"
+
+    if not info["connected"] and info.get("last_hint"):
+        # Sem isso o /status diria só "sem conexão" e a causa ficaria só no journal.
+        linha += f" ({info['last_hint']})"
+    return linha
 
 
 # ==========================================

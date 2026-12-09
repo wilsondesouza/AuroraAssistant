@@ -55,7 +55,7 @@ LOCAL_TZ_NAME = (
 BUSY_TIMEOUT_MS = max(1000, int(os.getenv("AURORA_DB_BUSY_TIMEOUT_MS", "5000")))
 
 # Incremente ao adicionar um item em MIGRATIONS.
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 _FALLBACK_OFFSET = timedelta(hours=-3)  # America/Sao_Paulo, sem horário de verão desde 2019
 
@@ -286,6 +286,14 @@ ALTER TABLE family_messages ADD COLUMN owner_chat_id TEXT;
 CREATE INDEX IF NOT EXISTS ix_family_messages_owner ON family_messages(owner_chat_id);
 """
 
+MIGRATION_7 = """
+-- F4.5 — âncora da série recorrente.
+--   series_anchor_utc -> horário ORIGINAL do lembrete na série (13h, por exemplo).
+-- A confirmação atrasada e o adiamento mexem em `trigger_at_utc`; sem uma âncora, o
+-- "13h todos os dias" virava "14h todos os dias" quando a pessoa confirmava às 14h.
+ALTER TABLE reminders ADD COLUMN series_anchor_utc TEXT;
+"""
+
 MIGRATIONS: List[str] = [
     MIGRATION_1,
     MIGRATION_2,
@@ -293,6 +301,7 @@ MIGRATIONS: List[str] = [
     MIGRATION_4,
     MIGRATION_5,
     MIGRATION_6,
+    MIGRATION_7,
 ]
 
 # Tabelas que o selftest confere (falha cedo se uma migração estiver incompleta).

@@ -196,6 +196,46 @@ def next_occurrence(recurrence: Optional[str], after: datetime) -> Optional[date
     return None
 
 
+MAX_CATCHUP = 400  # 400 saltos cobrem mais de um ano de série diária
+
+
+def next_occurrence_anchored(
+    recurrence: Optional[str],
+    anchor: datetime,
+    now: Optional[datetime] = None,
+) -> Optional[datetime]:
+    """
+    Próxima ocorrência **mantendo o horário da âncora**, já depois de `now`.
+
+    `next_occurrence(rule, after)` só sabe "depois deste instante". Quando quem chama
+    passa `agora`, um job diário das 13h que rodou 14h passa a rodar 14h para sempre —
+    e num lembrete de remédio controlado isso é grave. Aqui a referência é o horário
+    original; o `now` serve só para pular ocorrências perdidas (sem rajada de avisos).
+    """
+    spec = parse_recurrence(recurrence)
+    if spec is None:
+        return None
+
+    limite = now or _now_utc()
+    if limite.tzinfo is None:
+        limite = limite.replace(tzinfo=timezone.utc)
+
+    if spec["kind"] == "interval":
+        # Intervalo curto com âncora antiga exigiria milhares de saltos; a grade do
+        # intervalo é contínua, então "a partir de agora" é a resposta certa.
+        return next_occurrence(recurrence, limite)
+
+    proximo = next_occurrence(recurrence, anchor)
+    if proximo is None:
+        return None
+
+    saltos = 0
+    while proximo is not None and proximo <= limite and saltos < MAX_CATCHUP:
+        proximo = next_occurrence(recurrence, proximo)
+        saltos += 1
+    return proximo
+
+
 # ==========================================
 # CRUD DE JOBS
 # ==========================================
@@ -371,7 +411,18 @@ def _claim(job_id: int) -> bool:
 
 
 def _finish_success(job: Dict[str, Any], executed_at: datetime) -> None:
-    proximo = next_occurrence(job.get("recurrence"), executed_at)
+    # A base é o horário **agendado** do job, não o momento em que ele rodou: um job das
+    # 13h que rodou 14h (Pi ocupado, relógio atrasado) continua sendo das 13h.
+    base = executed_at
+    try:
+        agendado = job.get("run_at_utc")
+        if agendado:
+            base = datetime.fromisoformat(str(agendado).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        base = executed_at
+    # `now=executed_at`: só ocorrências perdidas até este instante são puladas —
+    # o limite é determinístico (nada de relógio real aqui).
+    proximo = next_occurrence_anchored(job.get("recurrence"), base, now=executed_at)
     agora = storage.utc_now_iso()
     try:
         with storage.transaction() as conn:

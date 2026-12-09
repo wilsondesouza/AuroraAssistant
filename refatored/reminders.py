@@ -951,8 +951,8 @@ def create(
                 "INSERT INTO reminders (title, trigger_at_utc, recurrence_rule, status,"
                 " requires_confirmation, retry_count, notify_telegram_on_miss,"
                 " created_at, updated_at, assignee_slug, assignee_name, assignee_article,"
-                " assignee_chat_id, owner_chat_id)"
-                " VALUES (?, ?, ?, 'pending', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " assignee_chat_id, owner_chat_id, series_anchor_utc)"
+                " VALUES (?, ?, ?, 'pending', ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     titulo,
                     quando_utc,
@@ -966,6 +966,9 @@ def create(
                     (membro or {}).get("article"),
                     (membro or {}).get("telegram_chat_id") or None,
                     dono or None,
+                    # Âncora imutável: o horário pedido hoje é a referência de todas as
+                    # ocorrências futuras. Confirmar atrasado muda só `trigger_at_utc`.
+                    quando_utc,
                 ),
             )
             reminder_id = int(cursor.lastrowid)
@@ -1138,11 +1141,36 @@ def _cancel_jobs(lembrete: Dict[str, Any], keep_recurring: bool = False) -> None
     scheduler.cancel_job(int(job_id))
 
 
+def _ancora_da_serie(lembrete: Dict[str, Any]) -> datetime:
+    """
+    Horário de referência da série: o **original**, nunca o instante da confirmação.
+
+    `series_anchor_utc` nasceu na migração 7; em séries antigas (coluna nula) a âncora
+    é a ocorrência atualmente agendada — o melhor que existe sem inventar histórico.
+    """
+    bruto = lembrete.get("series_anchor_utc") or lembrete.get("trigger_at_utc")
+    try:
+        return storage.parse_iso_utc(bruto)
+    except (TypeError, ValueError):
+        return storage.now_local()
+
+
+def _proxima_da_serie(lembrete: Dict[str, Any]) -> Optional[datetime]:
+    """Próxima ocorrência da série, ancorada no horário original (não em 'agora')."""
+    from refatored import scheduler
+
+    return scheduler.next_occurrence_anchored(
+        lembrete.get("recurrence_rule"),
+        _ancora_da_serie(lembrete),
+        now=storage.now_local(),
+    )
+
+
 def _reschedule_next(lembrete: Dict[str, Any]) -> None:
     """Reagenda a próxima ocorrência de uma série confirmada."""
     from refatored import scheduler
 
-    proximo = scheduler.next_occurrence(lembrete.get("recurrence_rule"), storage.now_local())
+    proximo = _proxima_da_serie(lembrete)
     if proximo is None:
         _set_status(int(lembrete["id"]), "done")
         return
@@ -1291,9 +1319,7 @@ def _handler_reminder(contexto: Dict[str, Any]) -> bool:
 def _finish_without_confirmation(lembrete: Dict[str, Any]) -> None:
     """Sem confirmação: a ocorrência terminou aqui. Série continua, avulso fecha."""
     if lembrete.get("recurrence_rule"):
-        from refatored import scheduler
-
-        proximo = scheduler.next_occurrence(lembrete.get("recurrence_rule"), storage.now_local())
+        proximo = _proxima_da_serie(lembrete)
         campos: Dict[str, Any] = {"status": "pending", "retry_count": 0}
         if proximo is not None:
             campos["trigger_at_utc"] = storage.to_utc_iso(proximo)

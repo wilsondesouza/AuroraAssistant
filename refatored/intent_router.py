@@ -53,6 +53,9 @@ from refatored.kitchen import parse_kitchen_local
 from refatored.conversions import parse_conversion_local
 from refatored.proactive import parse_proactive_local
 from refatored.insights import parse_insights_local
+from refatored.system_metrics import parse_system_local
+from refatored.tv_control import parse_tv_local
+from refatored.climate_control import parse_climate_local
 from refatored.routines import parse_routines_local
 from refatored.memory_store import memory_store, handle_memory_command_local
 from refatored.web_search_client import web_search_client
@@ -463,6 +466,21 @@ class IntentRouter:
                 "expect_followup": False,
             }
 
+        # 1.2a-bis. Métricas do Orange Pi (F4.5): CPU, RAM, temperatura e potência, lidas
+        # do banco do Smartlume. Vem ANTES do clima e dos insights porque "temperatura do
+        # pi" seria lida como previsão do tempo e "consumo do pi" como conta de luz.
+        resp_sistema = parse_system_local(mensagem)
+        if resp_sistema:
+            logger.info("Intenção local detectada: MÉTRICAS DO SISTEMA")
+            _falar_texto(resp_sistema)
+            conversation_memory.add_turn(mensagem, resp_sistema)
+            return {
+                "intent": "system_metrics",
+                "success": not isinstance(resp_sistema, SpokenError),
+                "message": resp_sistema,
+                "expect_followup": False,
+            }
+
         # 1.1. Hora
         resp_hora = get_time_response(mensagem)
         if resp_hora:
@@ -488,6 +506,35 @@ class IntentRouter:
                 "intent": "weather",
                 "success": not isinstance(resp_clima, SpokenError),
                 "message": resp_clima,
+                "expect_followup": False,
+            }
+
+        # 1.2a-ter. TV da sala (F4.5): volume, navegação, teclas e canais. Vem ANTES do
+        # conforto sonoro porque "aumenta o volume da tv" é a TV, não o som da casa.
+        resp_tv = parse_tv_local(mensagem)
+        if resp_tv:
+            logger.info("Intenção local detectada: TV DA SALA")
+            _falar_texto(resp_tv)
+            conversation_memory.add_turn(mensagem, resp_tv)
+            return {
+                "intent": "tv_control",
+                "success": not isinstance(resp_tv, SpokenError),
+                "message": resp_tv,
+                "expect_followup": False,
+            }
+
+        # 1.2a-quater. Ar-condicionado do quarto (F4.5): modo, vento, preset e temperatura.
+        # Antes do parser genérico de HA porque "liga o ar no baixo e 24 graus" tem três
+        # parâmetros e o parser de dispositivo resolveria só o "ligar".
+        resp_ar = parse_climate_local(mensagem)
+        if resp_ar:
+            logger.info("Intenção local detectada: AR-CONDICIONADO")
+            _falar_texto(resp_ar)
+            conversation_memory.add_turn(mensagem, resp_ar)
+            return {
+                "intent": "climate_control",
+                "success": not isinstance(resp_ar, SpokenError),
+                "message": resp_ar,
                 "expect_followup": False,
             }
 

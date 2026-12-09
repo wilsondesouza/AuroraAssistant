@@ -713,7 +713,16 @@ def _validar_config_ha():
 
 def ssl_context_ha() -> Optional[ssl.SSLContext]:
     """
-    Contexto TLS do Home Assistant — a mesma confiança do REST.
+    Contexto TLS do Home Assistant — a **mesma** confiança do REST.
+
+    Existia uma assimetria que só aparecia em produção, com certificado self-signed:
+    o `requests` recebia `verify=HA_CA_BUNDLE` e conversava com o HA; o
+    `websocket-client` não conhece `verify=` e validava contra a loja do sistema, então
+    o WebSocket morria com
+
+        [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed:
+        self-signed certificate in certificate chain
+
     Devolve `None` quando o HA é `http://` (não há TLS a configurar).
     """
     uri = _validar_config_ha()
@@ -738,7 +747,8 @@ def websocket_sslopt() -> Dict[str, Any]:
     """
     Opções de TLS para `websocket.create_connection` (`sslopt=`).
 
-    O `websocket-client` aceita um `SSLContext` pronto em `sslopt["context"]`
+    O `websocket-client` aceita um `SSLContext` pronto em `sslopt["context"]` — é o que
+    garante a mesma verificação de cadeia e de nome (SAN) que o REST faz.
     """
     contexto = ssl_context_ha()
     return {"context": contexto} if contexto is not None else {}
@@ -907,6 +917,71 @@ def executar_comando_ha(comando: Dict[str, Any]) -> Tuple[bool, str]:
     except Exception as e:
         logger.error(f"Exceção ao comunicar com Home Assistant: {e}")
         return False, "Falha de conexão com o Home Assistant."
+
+
+_RE_ENTITY_ID = re.compile(r"^[a-z_]+\.[a-z0-9_]+$")
+
+
+def chamar_servico_ha(
+    domain: str,
+    service: str,
+    data: Dict[str, Any],
+) -> Tuple[bool, str]:
+    """
+    Chama um serviço do HA com payload livre (TV, ar-condicionado, mídia).
+
+    Diferente de `executar_comando_ha`, aqui o `data` não passou pela whitelist do
+    `DEVICE_REGISTRY` — quem chama monta tudo (volume, `fan_mode`, canal...). Em troca,
+    o `entity_id` é validado no formato `dominio.objeto` antes de entrar na URL, e o
+    domínio/serviço também, para nada de barra/curinga virar caminho de API.
+
+    Devolve `(ok, detalhe)`: o detalhe é a mensagem de erro do HA (útil para dizer
+    *por que* não deu, em vez de um "não consegui" genérico).
+    """
+    dominio = (domain or "").strip().lower()
+    servico = (service or "").strip().lower()
+    if not re.fullmatch(r"[a-z_]+", dominio) or not re.fullmatch(r"[a-z_]+", servico):
+        return False, "serviço inválido"
+
+    payload = dict(data or {})
+    entidade = str(payload.get("entity_id") or "").strip()
+    if entidade and not _RE_ENTITY_ID.match(entidade):
+        return False, "entidade inválida"
+
+    if requests is None:
+        return False, "Biblioteca de requisições HTTP ausente."
+
+    url = f"{HA_URL}/api/services/{dominio}/{servico}"
+    logger.info("HA: serviço %s.%s (%s)", dominio, servico, entidade or "sem entidade")
+    try:
+        resp = requests.post(url, json=payload, **_transport_options())
+    except (HAConfigError, requests.exceptions.SSLError) as exc:
+        logger.warning("Falha de TLS ao chamar %s.%s: %s", dominio, servico, exc)
+        return False, "falha de TLS com o Home Assistant"
+    except requests.exceptions.Timeout:
+        return False, "tempo esgotado no Home Assistant"
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Falha de rede ao chamar %s.%s: %s", dominio, servico, exc)
+        return False, "falha de conexão com o Home Assistant"
+
+    if resp.status_code in (200, 201, 204):
+        return True, ""
+
+    detalhe = ""
+    try:
+        corpo = resp.json()
+        if isinstance(corpo, dict):
+            detalhe = str(corpo.get("message") or corpo.get("error") or "")
+    except ValueError:
+        detalhe = ""
+    logger.warning(
+        "HA recusou %s.%s (HTTP %s): %s",
+        dominio,
+        servico,
+        resp.status_code,
+        sanitize_for_log(detalhe or resp.text[:200]),
+    )
+    return False, detalhe or f"o Home Assistant respondeu HTTP {resp.status_code}"
 
 
 def resolver_lista_comandos(intencao_ou_lote: Any) -> List[Dict[str, Any]]:

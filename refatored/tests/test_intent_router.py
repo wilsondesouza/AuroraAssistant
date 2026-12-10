@@ -333,6 +333,73 @@ class TestIntentRouter(unittest.TestCase):
         self.assertEqual(res.get("intent"), "time")
 
 
+# ============================================================ F4.5: TV, AR E MÉTRICAS
+class ControlesNovosTests(unittest.TestCase):
+    """Os três controles novos entram no fast path — sem LLM e sem parser genérico de HA."""
+
+    def setUp(self):
+        self.router = IntentRouter()
+
+    @patch("refatored.intent_router.parse_tv_local", return_value="Canal 13.1 na TV.")
+    @patch("refatored.intent_router.parse_climate_local", return_value=None)
+    @patch("refatored.intent_router.parse_system_local", return_value=None)
+    @patch("refatored.intent_router.parse_proactive_local", return_value=None)
+    @patch("refatored.intent_router.parse_conversion_local", return_value=None)
+    @patch("refatored.intent_router.parse_kitchen_local", return_value=None)
+    @patch("refatored.intent_router.chamar_modelo")
+    @patch("refatored.intent_router.falar")
+    def test_tv_responde_sem_llm(self, mock_falar, mock_llm, _k, _c, _p, _s, _ar, _tv):
+        resultado = self.router.processar_mensagem("muda pro canal 13")
+
+        self.assertEqual(resultado.get("intent"), "tv_control")
+        self.assertTrue(resultado.get("success"))
+        mock_falar.assert_called_once_with("Canal 13.1 na TV.")
+        mock_llm.assert_not_called()
+
+    @patch("refatored.intent_router.parse_tv_local", return_value=None)
+    @patch("refatored.intent_router.parse_climate_local", return_value=SpokenError("não tem eco"))
+    @patch("refatored.intent_router.parse_system_local", return_value=None)
+    @patch("refatored.intent_router.parse_proactive_local", return_value=None)
+    @patch("refatored.intent_router.parse_conversion_local", return_value=None)
+    @patch("refatored.intent_router.parse_kitchen_local", return_value=None)
+    @patch("refatored.intent_router.falar")
+    def test_ar_com_erro_vira_success_false(self, _falar, _k, _c, _p, _s, _ar, _tv):
+        resultado = self.router.processar_mensagem("liga o ar no eco")
+
+        self.assertEqual(resultado.get("intent"), "climate_control")
+        self.assertFalse(resultado.get("success"))
+        self.assertIn("eco", resultado.get("message"))
+
+    @patch("refatored.intent_router.parse_tv_local", return_value=None)
+    @patch("refatored.intent_router.parse_climate_local", return_value=None)
+    @patch("refatored.intent_router.parse_system_local", return_value="O processador está em 12 por cento.")
+    @patch("refatored.intent_router.parse_proactive_local", return_value=None)
+    @patch("refatored.intent_router.parse_conversion_local", return_value=None)
+    @patch("refatored.intent_router.parse_kitchen_local", return_value=None)
+    @patch("refatored.intent_router.chamar_modelo")
+    @patch("refatored.intent_router.falar")
+    def test_metricas_do_sistema_sem_llm(self, _falar, mock_llm, _k, _c, _p, _s, _ar, _tv):
+        resultado = self.router.processar_mensagem("como está o pi?")
+
+        self.assertEqual(resultado.get("intent"), "system_metrics")
+        self.assertTrue(resultado.get("success"))
+        mock_llm.assert_not_called()
+
+    @patch("refatored.intent_router.parse_tv_local", return_value=None)
+    @patch("refatored.intent_router.parse_climate_local", return_value=None)
+    @patch("refatored.intent_router.parse_system_local", return_value=None)
+    @patch("refatored.intent_router.parse_proactive_local", return_value=None)
+    @patch("refatored.intent_router.parse_conversion_local", return_value=None)
+    @patch("refatored.intent_router.parse_kitchen_local", return_value=None)
+    @patch("refatored.intent_router.executar_comando_ha", return_value=(True, "ok"))
+    @patch("refatored.intent_router.play_confirmation")
+    @patch("refatored.intent_router.falar")
+    def test_luz_continua_no_parser_de_ha(self, _falar, _conf, _ha, _k, _c, _p, _s, _ar, _tv):
+        resultado = self.router.processar_mensagem("liga a luz da sala")
+
+        self.assertEqual(resultado.get("intent"), "home_assistant_local")
+
+
 if __name__ == "__main__":
     unittest.main()
 

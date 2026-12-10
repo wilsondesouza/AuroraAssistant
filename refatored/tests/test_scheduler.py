@@ -432,3 +432,58 @@ class CliTests(SchedulerTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ============================================================ F4.5: ÂNCORA
+class RecorrenciaAncoradaTests(SchedulerTestCase):
+    """`next_occurrence_anchored`: a hora original manda, não o instante da execução."""
+
+    def test_diaria_confirmada_atrasada_volta_para_a_hora_original(self):
+        ancora = _local(2026, 11, 27, 13, 0).astimezone(timezone.utc)
+        agora = _local(2026, 11, 27, 14, 5)
+        proximo = scheduler.next_occurrence_anchored("daily", ancora, now=agora)
+        self.assertEqual(storage.to_local(proximo), _local(2026, 11, 28, 13, 0))
+
+    def test_pula_ocorrencias_perdidas_sem_rajada(self):
+        ancora = _local(2026, 11, 20, 13, 0).astimezone(timezone.utc)
+        agora = _local(2026, 11, 27, 14, 5)
+        proximo = scheduler.next_occurrence_anchored("daily", ancora, now=agora)
+        self.assertEqual(storage.to_local(proximo), _local(2026, 11, 28, 13, 0))
+
+    def test_sem_limite_o_proximo_e_o_dia_seguinte(self):
+        ancora = _local(2026, 11, 27, 13, 0).astimezone(timezone.utc)
+        proximo = scheduler.next_occurrence("daily", ancora)
+        self.assertEqual(storage.to_local(proximo), _local(2026, 11, 28, 13, 0))
+
+    def test_sem_recorrencia_devolve_none(self):
+        self.assertIsNone(scheduler.next_occurrence_anchored(None, _local(2026, 11, 27, 13, 0)))
+
+    def test_intervalo_curto_nao_entra_em_laco_infinito(self):
+        # Grade de intervalo é contínua: a base volta a ser "agora", não a âncora antiga.
+        ancora = _local(2026, 11, 1, 0, 0).astimezone(timezone.utc)
+        agora = _local(2026, 11, 27, 14, 0)
+        proximo = scheduler.next_occurrence_anchored("interval:60", ancora, now=agora)
+        self.assertEqual(storage.to_local(proximo), _local(2026, 11, 27, 14, 1))
+
+    def test_finish_success_usa_o_horario_agendado(self):
+        job_id = scheduler.add_job(
+            kind="demo",
+            run_at=_local(2026, 11, 27, 13, 0),
+            recurrence="daily",
+            misfire="run",
+        )
+        job = scheduler.get_job(job_id)
+        scheduler._finish_success(job, executed_at=_local(2026, 11, 27, 14, 5))
+
+        reagendado = storage.to_local(scheduler.get_job(job_id)["run_at_utc"])
+        self.assertEqual(reagendado, _local(2026, 11, 28, 13, 0))
+
+    def test_tick_de_serie_atrasada_mantem_a_hora(self):
+        job_id = scheduler.add_job(
+            kind="demo", run_at=_local(2026, 11, 27, 13, 0), recurrence="daily", misfire="run"
+        )
+        scheduler.register_handler("demo", lambda job: None)
+        scheduler.tick(now=_local(2026, 11, 27, 14, 5))
+
+        reagendado = storage.to_local(scheduler.get_job(job_id)["run_at_utc"])
+        self.assertEqual(reagendado, _local(2026, 11, 28, 13, 0))

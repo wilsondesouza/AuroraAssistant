@@ -119,7 +119,9 @@ class TestHATLS(unittest.TestCase):
             self.assertEqual(diag.main(), 0)
             self.assertIn('401', out.getvalue())
             self.assertNotIn('Bearer', out.getvalue())
-        self.assertEqual(self.calls, [('GET', '/api/', None, b'')])
+        # F4.4: o diagnóstico agora também bate no WebSocket (mesmo servidor de teste).
+        self.assertEqual(self.calls[0], ('GET', '/api/', None, b''))
+        self.assertTrue(all(auth is None for _, _, auth, _ in self.calls))  # token nunca sai no diagnóstico
 
     def test_no_redirect_no_automatic_downgrade(self):
         self.start()
@@ -132,3 +134,132 @@ class TestHATLS(unittest.TestCase):
             with patch.object(ha, 'HA_CA_BUNDLE', ''):
                 self.assertIs(ha._transport_options()['verify'], True)
         self.assertEqual(len(self.calls), 1)
+
+
+    # ---------------------------------------------------------------- F4.4: WebSocket
+    def _handshake(self, contexto):
+        """Abre um socket TLS cru contra o servidor de teste com o contexto dado."""
+        import socket
+
+        porta = int(self.base.rsplit(':', 1)[1])
+        with socket.create_connection(('127.0.0.1', porta), timeout=5) as bruto:
+            with contexto.wrap_socket(bruto, server_hostname='localhost') as tls:
+                return tls.version()
+
+    def test_websocket_usa_o_mesmo_pem_do_rest(self):
+        self.start()
+        contexto = ha.ssl_context_ha()
+        self.assertIsNotNone(contexto)
+        self.assertTrue(contexto.check_hostname)
+        self.assertEqual(contexto.verify_mode, ssl.CERT_REQUIRED)
+        # A cadeia (raiz própria + intermediária) valida com o PEM do HA...
+        self.assertTrue(self._handshake(contexto))
+        # ...e o contexto padrão do sistema continua recusando: era esse o bug do WS.
+        with self.assertRaises(ssl.SSLError):
+            self._handshake(ssl.create_default_context())
+
+    def test_websocket_sslopt_entrega_o_contexto(self):
+        self.start()
+        opcoes = ha.websocket_sslopt()
+        self.assertIn('context', opcoes)
+        self.assertIsInstance(opcoes['context'], ssl.SSLContext)
+
+    def test_websocket_em_http_nao_tem_tls(self):
+        with patch.object(ha, 'HA_URL', 'http://127.0.0.1:8123'), patch.object(ha, 'HA_CA_BUNDLE', ''):
+            self.assertIsNone(ha.ssl_context_ha())
+            self.assertEqual(ha.websocket_sslopt(), {})
+
+    def test_websocket_sem_pem_usa_confianca_do_sistema(self):
+        self.start()
+        with patch.object(ha, 'HA_CA_BUNDLE', ''):
+            contexto = ha.ssl_context_ha()
+        self.assertIsInstance(contexto, ssl.SSLContext)
+        with self.assertRaises(ssl.SSLError):
+            self._handshake(contexto)  # self-signed não é confiável sem o PEM
+
+    def test_pem_invalido_falha_cedo_com_mensagem_do_pem(self):
+        self.start()
+        ruim = self.tmp / 'ruim.pem'
+        ruim.write_text('isto não é um certificado', encoding='utf-8')
+        with patch.object(ha, 'HA_CA_BUNDLE', str(ruim)):
+            with self.assertRaises(ha.HAConfigError) as ctx:
+                ha.ssl_context_ha()
+        self.assertIn('HA_CA_BUNDLE', str(ctx.exception))
+
+
+@unittest.skipUnless(ha.requests and shutil.which('openssl'), 'Requer requests e openssl')
+class TestWebSocketTLSNoProativo(unittest.TestCase):
+    """O laço do `proactive` passa o contexto TLS adiante (era ele que caía)."""
+
+    def test_loop_passa_sslopt_para_o_create_connection(self):
+        import threading
+
+        from refatored import proactive as pr
+
+        capturado = {}
+
+        class WSFalso:
+            def send(self, *_): pass
+            def recv(self): return '{"type":"auth_required"}'
+            def close(self): pass
+
+        class ModuloFalso:
+            class WebSocketException(Exception):
+                pass
+
+            def create_connection(self, *args, **kwargs):
+                capturado['args'] = args
+                capturado['kwargs'] = kwargs
+                raise OSError('parei aqui')
+
+        stop = threading.Event()
+        stop.wait = lambda _s=None: (stop.set(), False)[1]
+
+        with patch.object(pr, 'websocket', ModuloFalso()), patch.object(
+            pr.home_assistant, 'websocket_url', return_value='wss://ha.local:8123/api/websocket'
+        ), patch.object(pr, '_semear_cache', return_value=0), patch.object(
+            pr.home_assistant, 'websocket_sslopt', return_value={'context': 'contexto-de-teste'}
+        ), self.assertLogs('refatored.proactive', level='WARNING'):
+            pr._loop_websocket(stop)
+
+        self.assertEqual(capturado['kwargs']['sslopt'], {'context': 'contexto-de-teste'})
+        self.assertEqual(capturado['kwargs']['timeout'], 75)
+
+    def test_erro_de_certificado_vira_dica_no_log_e_no_status(self):
+        import threading
+
+        from refatored import proactive as pr
+
+        class ModuloFalso:
+            class WebSocketException(Exception):
+                pass
+
+            def create_connection(self, *_a, **_k):
+                raise OSError(
+                    "[SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: "
+                    "self-signed certificate in certificate chain (_ssl.c:992)"
+                )
+
+        stop = threading.Event()
+        stop.wait = lambda _s=None: (stop.set(), False)[1]
+
+        with patch.object(pr, 'websocket', ModuloFalso()), patch.object(
+            pr.home_assistant, 'websocket_url', return_value='wss://ha.local:8123/api/websocket'
+        ), patch.object(pr, '_semear_cache', return_value=0), patch.object(
+            pr.home_assistant, 'websocket_sslopt', return_value={}
+        ), self.assertLogs('refatored.proactive', level='WARNING') as logs:
+            pr._loop_websocket(stop)
+
+        self.assertIn('HA_CA_BUNDLE', '\n'.join(logs.output))
+        self.assertIn('HA_CA_BUNDLE', pr.status()['last_hint'])
+        self.assertIn('HA_CA_BUNDLE', pr.status_line())
+
+    def test_sem_erro_de_tls_nao_inventa_dica(self):
+        from refatored import proactive as pr
+
+        self.assertIn('recusou', pr._dica_de_conexao('Connection refused'))
+        self.assertEqual(pr._dica_de_conexao('algo estranho'), '')
+
+
+if __name__ == "__main__":
+    unittest.main()

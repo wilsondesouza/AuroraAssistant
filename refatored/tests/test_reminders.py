@@ -1144,3 +1144,116 @@ class LifecycleTests(RemindersTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ============================================================ F4.5: ÂNCORA DA SÉRIE
+class AncoraDaSerieTests(RemindersTestCase):
+    """
+    Reclamação do uso real: lembrete das 13h confirmado às 14h passava a tocar 14h.
+
+    A hora da série é imutável — vale para remédio controlado. Só `snooze` (pedido
+    explícito) mexe no horário, e mesmo ele não move as ocorrências seguintes.
+    """
+
+    def _serie_13h(self, **kwargs):
+        return reminders.create(
+            "tomar o remédio da pressão",
+            datetime(2026, 11, 27, 13, 0, tzinfo=storage.LOCAL_TZ),
+            recurrence="daily",
+            **kwargs,
+        )
+
+    def test_confirmacao_atrasada_preserva_o_horario(self):
+        reminder_id = self._serie_13h()
+        atrasado = datetime(2026, 11, 27, 14, 5, tzinfo=storage.LOCAL_TZ)
+
+        with patch.object(storage, "now_local", return_value=atrasado):
+            reminders.confirm(reminder_id)
+
+        lembrete = reminders.get(reminder_id)
+        proximo = storage.to_local(lembrete["trigger_at_utc"])
+        self.assertEqual(proximo.date(), datetime(2026, 11, 28).date())
+        self.assertEqual((proximo.hour, proximo.minute), (13, 0))
+
+    def test_confirmacao_muito_atrasada_continua_as_13h(self):
+        reminder_id = self._serie_13h()
+        atrasado = datetime(2026, 11, 27, 22, 40, tzinfo=storage.LOCAL_TZ)
+
+        with patch.object(storage, "now_local", return_value=atrasado):
+            reminders.confirm(reminder_id)
+
+        proximo = storage.to_local(reminders.get(reminder_id)["trigger_at_utc"])
+        self.assertEqual((proximo.day, proximo.hour), (28, 13))
+
+    def test_serie_de_varios_dias_pula_para_o_proximo_dia_na_hora_certa(self):
+        # Criada dia 20, nunca confirmada; hoje é dia 27 e a pessoa confirma 14h.
+        reminder_id = reminders.create(
+            "remédio",
+            datetime(2026, 11, 20, 13, 0, tzinfo=storage.LOCAL_TZ),
+            recurrence="daily",
+        )
+        atrasado = datetime(2026, 11, 27, 14, 5, tzinfo=storage.LOCAL_TZ)
+
+        with patch.object(storage, "now_local", return_value=atrasado):
+            reminders.confirm(reminder_id)
+
+        proximo = storage.to_local(reminders.get(reminder_id)["trigger_at_utc"])
+        self.assertEqual(proximo, datetime(2026, 11, 28, 13, 0, tzinfo=storage.LOCAL_TZ))
+
+    def test_adiar_nao_move_a_hora_da_serie(self):
+        reminder_id = self._serie_13h()
+        atrasado = datetime(2026, 11, 27, 14, 5, tzinfo=storage.LOCAL_TZ)
+
+        with patch.object(storage, "now_local", return_value=atrasado):
+            reminders.snooze(reminder_id, 20)
+            adiado = storage.to_local(reminders.get(reminder_id)["trigger_at_utc"])
+            self.assertEqual((adiado.hour, adiado.minute), (14, 25))
+            # A ocorrência adiada é resolvida; a seguinte volta para as 13h.
+            reminders.confirm(reminder_id)
+
+        proximo = storage.to_local(reminders.get(reminder_id)["trigger_at_utc"])
+        self.assertEqual(proximo, datetime(2026, 11, 28, 13, 0, tzinfo=storage.LOCAL_TZ))
+
+    def test_sem_confirmacao_tambem_preserva_o_horario(self):
+        reminder_id = self._serie_13h(requires_confirmation=False)
+        atrasado = datetime(2026, 11, 27, 14, 5, tzinfo=storage.LOCAL_TZ)
+
+        with patch.object(storage, "now_local", return_value=atrasado):
+            with patch("refatored.notifier.notify", return_value="sent"):
+                scheduler.tick()
+
+        proximo = storage.to_local(reminders.get(reminder_id)["trigger_at_utc"])
+        self.assertEqual((proximo.hour, proximo.minute), (13, 0))
+
+    def test_serie_sem_ancora_usa_a_ocorrencia_agendada(self):
+        # Série criada antes da migração 7: a âncora volta a ser o horário agendado.
+        reminder_id = self._serie_13h()
+        with storage.transaction() as conn:
+            conn.execute("UPDATE reminders SET series_anchor_utc=NULL WHERE id=?", (reminder_id,))
+
+        atrasado = datetime(2026, 11, 27, 14, 5, tzinfo=storage.LOCAL_TZ)
+        with patch.object(storage, "now_local", return_value=atrasado):
+            reminders.confirm(reminder_id)
+
+        proximo = storage.to_local(reminders.get(reminder_id)["trigger_at_utc"])
+        self.assertEqual((proximo.day, proximo.hour), (28, 13))
+
+    def test_create_grava_a_ancora_igual_ao_disparo(self):
+        reminder_id = self._serie_13h()
+        lembrete = reminders.get(reminder_id)
+        self.assertEqual(lembrete["series_anchor_utc"], lembrete["trigger_at_utc"])
+
+    def test_serie_semanal_mantem_dia_e_hora(self):
+        # 27/11/2026 é sexta; a série semanal tem de voltar na sexta às 13h.
+        reminder_id = reminders.create(
+            "trocar o curativo",
+            datetime(2026, 11, 27, 13, 0, tzinfo=storage.LOCAL_TZ),
+            recurrence="weekly:5",
+        )
+        atrasado = datetime(2026, 11, 27, 15, 30, tzinfo=storage.LOCAL_TZ)
+
+        with patch.object(storage, "now_local", return_value=atrasado):
+            reminders.confirm(reminder_id)
+
+        proximo = storage.to_local(reminders.get(reminder_id)["trigger_at_utc"])
+        self.assertEqual(proximo, datetime(2026, 12, 4, 13, 0, tzinfo=storage.LOCAL_TZ))

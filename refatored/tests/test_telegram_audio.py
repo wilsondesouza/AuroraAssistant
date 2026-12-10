@@ -408,7 +408,9 @@ class ConversaoTests(BaseAudioTest):
     def test_falha_de_conversao_vira_codigo_formato(self):
         origem = self.pasta / "entrada.oga"
         origem.write_bytes(b"isto nao e audio")
-        with self._com_ffmpeg(), patch.dict("os.environ", {"FAKE_FFMPEG_FAIL": "1"}):
+        with self._com_ffmpeg(), patch.dict("os.environ", {"FAKE_FFMPEG_FAIL": "1"}), patch.object(
+            telegram_audio, "_stt_disponivel", return_value=True
+        ):
             texto, erro = telegram_audio.transcrever(origem.read_bytes(), ".oga")
         self.assertIsNone(texto)
         self.assertEqual(erro, "formato")

@@ -50,7 +50,19 @@ def conferir_tv() -> bool:
     remoto, player = tv_control.entidades()
     print(f"remote:      {remoto or '✗ não encontrado'}")
     print(f"media_player:{player or '✗ não encontrado'}")
-    print(f"modo de canal: {os.getenv(tv_control.CANAL_MODO_ENV) or 'channel'}")
+    from refatored import tv_channels
+
+    registro = tv_channels.canais()
+    arquivo = tv_channels.caminho()
+    print(f"registro de canais: {len(registro)} canais "
+          f"({'arquivo ' + str(arquivo) if arquivo.exists() else 'padrão do Rio'})")
+    print(f"modo de canal: {os.getenv(tv_control.MODO_ENV) or 'sintonizar'}"
+          f"  ·  seta: {os.getenv(tv_control.SETA_ENV) or 'DPAD_UP'}"
+          f"  ·  app Live: {os.getenv(tv_control.LIVE_ENV) or '(não configurado)'}")
+    for apelido in ("record", "globo", "rbi 2"):
+        entrada = tv_channels.resolver(apelido)
+        if entrada:
+            print(f"  '{apelido}' → {tv_channels.numero(entrada)} ({tv_channels.descricao(entrada)})")
     if not remoto and not player:
         print("  → defina AURORA_TV_REMOTE / AURORA_TV_MEDIA_PLAYER no .env")
         return False

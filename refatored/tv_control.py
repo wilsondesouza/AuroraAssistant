@@ -1,5 +1,5 @@
 """
-Controle da TV da sala (F4.5) — volume, navegação, teclas e canais.
+Controle da TV da sala (F4.5) — volume, navegação, teclas e sintonia de canais.
 
 Usa a integração `androidtv_remote` do Home Assistant, que expõe duas entidades:
 
@@ -7,27 +7,52 @@ Usa a integração `androidtv_remote` do Home Assistant, que expõe duas entidad
 - `media_player.<tv>` → `media_player.volume_*` e `media_player.play_media`.
 
 Ligar/desligar e abrir apps continuam com as automações que já existem; aqui entra o
-que faltava: **volume, navegação e troca de canal**.
+que faltava: **volume, navegação e sintonia de canal**.
 
-Canais: no `androidtv_remote` o `play_media` aceita
-`media_content_type: channel` com `media_content_id` **inteiro** — a doc oficial é
-explícita ("the channel needs to be the integer number"). Na casa do usuário nenhum
-canal de verdade é inteiro: o sinal analógico sempre vem com `.1` (13 → 13.1). Por isso
-"canal 13.1" é enviado como `13`, e o `.1` não é jogado fora: aparece na resposta falada
-e, quando o `.` não é 1 (13.2, por exemplo), a Aurora avisa que não consegue digitar
-ponto — em vez de trocar de canal em silêncio e deixar a pessoa achando que deu certo.
+## Por que a sintonia é feita no controle, e não no `play_media`
 
-Se o `play_media` de canal não funcionar no firmware da TV (a doc avisa que esse caminho
-depende do aparelho), dá para trocar para digitação por teclas com
-`AURORA_TV_CANAL_MODO=digitos`.
+O `androidtv_remote` **não tem API de canal**. O código da integração
+(`components/androidtv_remote/media_player.py`) mostra o que `media_content_type:
+channel` faz de verdade:
+
+```python
+if media_type == MediaType.CHANNEL:
+    if not media_id.isnumeric():
+        raise HomeAssistantError(...)          # só aceita inteiro, por isso
+    self._channel_set_task = asyncio.create_task(self._send_key_commands(list(media_id)))
+```
+
+Ou seja: ele digita os dígitos (0,1 s entre eles) e **não aperta nada no fim** — nem
+ENTER. É por isso que um canal inteiro "não existe" no ar: a TV tem 13.1, 13.2, 13.3, e
+quem só digita `13` fica no canal virtual sem entrar no subcanal.
+
+A solução desta casa, validada no uso real, é uma **sequência de sintonia**:
+
+```
+dígitos do canal  +  N × DPAD_UP     (N = número do subcanal: .1 → 1 seta, .2 → 2, ...)
+```
+
+Falar "canal 13" ou "põe na Record" produz a mesma sequência: `1`, `3`, `DPAD_UP`.
+Para 8.2 (`RBI TV (2)`): `8`, `DPAD_UP`, `DPAD_UP`.
+
+Tudo sai por `remote.send_command`, um caminho só, com pausa entre as teclas — a TV
+perde tecla quando a sequência vai colada. Quem quiser reproduzir o comando duplo pelo
+`media_player` (o caminho documentado, mesmo efeito) usa `AURORA_TV_CANAL_MODO=channel`.
+
+**Limite honesto:** o `media_player` do `androidtv_remote` é `assumed_state = True` — ele
+não informa em que canal a TV está. A Aurora não pode conferir o resultado; por isso a
+sintonia é determinística (número fixo de setas, configurável) e existe o comando de
+correção "sobe/desce o subcanal", para o ajuste fino ficar a uma frase de distância.
 """
 
 import logging
 import os
 import re
 import time
+import unicodedata
 from typing import Any, Dict, List, Optional, Tuple
 
+from refatored import tv_channels
 from refatored.command_result import SpokenError
 from refatored.home_assistant import (
     chamar_servico_ha,
@@ -41,10 +66,21 @@ logger = logging.getLogger(__name__)
 # da própria integração (`current_activity` no remote, `app_id` no media_player).
 REMOTE_ENV = "AURORA_TV_REMOTE"
 MEDIA_PLAYER_ENV = "AURORA_TV_MEDIA_PLAYER"
-CANAL_MODO_ENV = "AURORA_TV_CANAL_MODO"
+MODO_ENV = "AURORA_TV_CANAL_MODO"
+SETA_ENV = "AURORA_TV_SETA_SUBCANAL"
+PASSOS_ENV = "AURORA_TV_PASSOS_SUBCANAL"
 LIVE_ENV = "AURORA_TV_LIVE_APP"
+AVISO_APP_ENV = "AURORA_TV_AVISAR_APP"
 
-PAUSA_ENTRE_TECLAS = 0.35  # segundos entre dígitos — a TV perde tecla se for tudo junto
+PAUSA_ENTRE_TECLAS = 0.35  # dígitos
+PAUSA_ENTRE_SETAS = 0.25  # setas do subcanal
+
+# Apps em que o número do canal não entra: a TV está em streaming, não no TV Live.
+RE_APP_STREAMING = re.compile(
+    r"(netflix|youtube|prime\s*video|disney|globoplay|spotify|hbo|max|paramount|"
+    r"deezer|plex|kodi|twitch|crunchyroll|apple\s*tv)",
+    re.IGNORECASE,
+)
 
 # Teclas do `remote.send_command`, exatamente como a doc nomeia.
 TECLAS_NAVEGACAO = {
@@ -66,6 +102,11 @@ TECLAS_NAVEGACAO = {
     "guia": "GUIDE",
     "info": "INFO",
     "sair": "EXPLORER",
+    "canal+": "CHANNEL_UP",
+    "proximo": "CHANNEL_UP",
+    "canal-": "CHANNEL_DOWN",
+    "anterior": "CHANNEL_DOWN",
+    
 }
 TECLAS_MIDIA = {
     "play": "MEDIA_PLAY",
@@ -93,8 +134,6 @@ _RE_TV = re.compile(r"\b(tv|televisao|televisão|televisor|telezinho)\b", re.IGN
 
 def _norm(texto: str) -> str:
     """Minúsculas, sem acento e com espaços normalizados (comparação de fala)."""
-    import unicodedata
-
     sem_acento = "".join(
         c for c in unicodedata.normalize("NFD", (texto or "").lower()) if unicodedata.category(c) != "Mn"
     )
@@ -150,121 +189,163 @@ def entidades() -> Tuple[Optional[str], Optional[str]]:
     return remoto, player
 
 
-def _enviar_teclas(remoto: Optional[str], teclas: List[str]) -> Tuple[bool, str]:
-    """Manda teclas em sequência; para na primeira falha."""
+def _enviar_teclas(remoto: Optional[str], teclas: List[str], pausa: float = PAUSA_ENTRE_TECLAS) -> Tuple[bool, str]:
+    """Manda teclas em sequência (com pausa entre elas); para na primeira falha."""
     if not remoto:
         return False, "não achei o controle da TV no Home Assistant"
-    for tecla in teclas:
+    for indice, tecla in enumerate(teclas):
         ok, detalhe = chamar_servico_ha("remote", "send_command", {"entity_id": remoto, "command": tecla})
         if not ok:
             return False, detalhe or f"a TV recusou a tecla {tecla}"
+        if indice < len(teclas) - 1 and pausa > 0:
+            time.sleep(pausa)
     return True, ""
 
 
-def _digitacao_segura(remoto: Optional[str], digitos: str) -> Tuple[bool, str]:
-    """
-    Digita número + ENTER na TV, uma tecla por chamada.
+# ==========================================
+# SINTONIA DE CANAL
+# ==========================================
 
-    Cada dígito é um `send_command` separado: mandar `"13"` de uma vez não existe na
-    lista de comandos (os dígitos são teclas individuais).
+def _seta_do_subcanal() -> str:
+    """Seta que anda para o próximo subcanal (`DPAD_UP`; `DPAD_DOWN` se a lista for invertida)."""
+    escolhida = (os.getenv(SETA_ENV) or "DPAD_UP").strip().upper()
+    return escolhida if escolhida in ("DPAD_UP", "DPAD_DOWN") else "DPAD_UP"
+
+
+def passos_subcanal(sub: int) -> int:
     """
-    teclas = list(digitos) + ["ENTER"]
-    for indice, tecla in enumerate(teclas):
-        ok, detalhe = _enviar_teclas(remoto, [tecla])
+    Quantas setas até o subcanal pedido.
+
+    Padrão empírico desta TV: digitar `13` deixa no canal virtual e cada `DPAD_UP` entra
+    um subcanal — logo `.1` = 1 seta, `.2` = 2, `.3` = 3, `.4` = 4. Quem tiver um
+    firmware diferente fixa o número em `AURORA_TV_PASSOS_SUBCANAL`.
+    """
+    bruto = (os.getenv(PASSOS_ENV) or "").strip()
+    if bruto.isdigit():
+        return max(0, min(9, int(bruto)))
+    return max(1, min(9, int(sub)))
+
+
+def _app_atual() -> str:
+    """Nome do app em primeiro plano, se o HA souber (só para o aviso de streaming)."""
+    dados = estado_tv()
+    return str(dados.get("app") or "")
+
+
+def _abrir_live() -> Tuple[bool, str]:
+    """
+    Abre o app de TV ao vivo antes de digitar, quando `AURORA_TV_LIVE_APP` está definido.
+
+    Sem essa variável, a Aurora confia nas automações da casa (ou no app que já estiver
+    aberto) e só avisa quando reconhece um app de streaming na frente.
+    """
+    app = (os.getenv(LIVE_ENV) or "").strip()
+    if not app:
+        return True, ""
+    _, player = entidades()
+    if not player:
+        return False, "não achei o player da TV para abrir o app de TV ao vivo"
+    return chamar_servico_ha(
+        "media_player",
+        "play_media",
+        {"entity_id": player, "media_content_id": app, "media_content_type": "app"},
+    )
+
+
+def sintonizar(canal: int, sub: int = 1, nome: Optional[str] = None) -> Tuple[bool, str]:
+    """
+    Sintoniza `canal.sub` e devolve `(ok, fala)`.
+
+    Sequência padrão (`AURORA_TV_CANAL_MODO=sintonizar`): dígitos + N × seta, tudo pelo
+    `remote.send_command`. Alternativas:
+      - `channel`: `media_player.play_media` com o inteiro (o caminho documentado, que
+        digita os dígitos) e depois as setas — o "comando duplo" original;
+      - `digitos`: dígitos + ENTER, sem setas (para TV em que ENTER confirma o canal).
+    """
+    canal = int(canal)
+    sub = max(1, int(sub or 1))
+    remoto, player = entidades()
+    modo = _norm(os.getenv(MODO_ENV) or "sintonizar")
+
+    abriu, detalhe_live = _abrir_live()
+    if not abriu:
+        logger.info("Não abri o app de TV ao vivo (%s); sigo com a sintonia.", detalhe_live)
+
+    seta = _seta_do_subcanal()
+    passos = passos_subcanal(sub)
+    digitos = list(str(canal))
+
+    if modo == "digitos":
+        alvo = digitos + ["ENTER"]
+        ok, detalhe = _enviar_teclas(remoto, alvo)
         if not ok:
             return False, detalhe
-        if indice < len(teclas) - 1:
+    else:
+        if modo == "channel" and player:
+            ok, detalhe = chamar_servico_ha(
+                "media_player",
+                "play_media",
+                {
+                    "entity_id": player,
+                    "media_content_id": canal,
+                    "media_content_type": "channel",
+                },
+            )
+            if not ok:
+                logger.info("play_media de canal falhou (%s); digitando pelo controle.", detalhe)
+                ok, detalhe = _enviar_teclas(remoto, digitos)
+                if not ok:
+                    return False, detalhe
+        else:
+            ok, detalhe = _enviar_teclas(remoto, digitos)
+            if not ok:
+                return False, detalhe
+
+        # O coração do ajuste: cada seta entra um subcanal do DTV brasileiro.
+        if passos:
             time.sleep(PAUSA_ENTRE_TECLAS)
-    return True, ""
+            ok, detalhe = _enviar_teclas(remoto, [seta] * passos, pausa=PAUSA_ENTRE_SETAS)
+            if not ok:
+                return False, detalhe
+
+    fala = f"Coloquei no canal {canal}.{sub}"
+    fala += f", {nome}." if nome else "."
+    aviso = _aviso_app()
+    return True, fala + (f" {aviso}" if aviso else "")
+
+
+def _aviso_app() -> str:
+    """
+    Aviso curto quando a TV está num app de streaming.
+
+    O `media_player` do `androidtv_remote` não informa o canal, mas informa o app — e é
+    isso que costuma explicar "o número não entrou". Se `AURORA_TV_LIVE_APP` está
+    configurado, a Aurora já abriu o app certo e não há o que avisar.
+    """
+    if (os.getenv(LIVE_ENV) or "").strip():
+        return ""
+    if _norm(os.getenv(AVISO_APP_ENV) or "1") in ("0", "nao", "não", "off", "false"):
+        return ""
+    app = _app_atual()
+    if app and RE_APP_STREAMING.search(app):
+        return f"(a TV estava no {app}: se o canal não entrar, saia do app e peça de novo.)"
+    return ""
+
+
+def mover_subcanal(direcao: int) -> Tuple[bool, str]:
+    """Uma seta para o lado pedido — correção fina quando a sintonia cai no vizinho."""
+    remoto, _ = entidades()
+    base = _seta_do_subcanal()
+    normal = base if direcao >= 0 else ("DPAD_DOWN" if base == "DPAD_UP" else "DPAD_UP")
+    ok, detalhe = _enviar_teclas(remoto, [normal])
+    if not ok:
+        return False, detalhe
+    lado = "próximo" if normal == "DPAD_UP" else "anterior"
+    return True, f"Fui para o subcanal {lado}."
 
 
 # ==========================================
-# CANAIS
-# ==========================================
-
-def _inteiro_de_canal(texto: str) -> Optional[Tuple[int, Optional[int]]]:
-    """
-    '13', '13.1', '13,1' ou 'canal treze ponto um' → (13, 1). Sem número, `None`.
-
-    O `.1` não é enfeite: é o canal real da casa. Guardamos a parte decimal para dizer
-    a verdade na resposta, mas o HA só recebe o inteiro (é o que o `channel` aceita).
-    """
-    limpo = _norm(texto)
-
-    achado = re.search(r"\bcanal\s+(\d{1,3})(?:\s*(?:[.,]|ponto)\s*(\d{1,2}))?", limpo)
-    if achado is None:
-        achado = re.search(r"\b(\d{1,3})(?:\s*(?:[.,]|ponto)\s*(\d{1,2}))?\b", limpo)
-    if achado:
-        inteiro = int(achado.group(1))
-        decimal = achado.group(2)
-        return inteiro, int(decimal) if decimal else None
-
-    # "canal treze", "canal treze ponto um"
-    falado = re.search(r"\bcanal\s+([a-z\s]+)$", limpo)
-    if falado:
-        partes = falado.group(1).split("ponto")
-        numero = _numero_falado(partes[0])
-        if numero is not None:
-            decimal = _numero_falado(partes[1]) if len(partes) > 1 else None
-            return numero, decimal
-    return None
-
-
-def _numero_falado(texto: str) -> Optional[int]:
-    """Soma palavras-número: 'vinte e um' → 21, 'treze' → 13."""
-    total = 0
-    achou = False
-    for palavra in _norm(texto).split():
-        if palavra in ("e", "ponto"):
-            continue
-        valor = NUMEROS_FALADOS.get(palavra)
-        if valor is None:
-            continue
-        total += valor
-        achou = True
-    return total if achou else None
-
-
-def trocar_canal(inteiro: int, decimal: Optional[int] = None) -> Tuple[bool, str]:
-    """
-    Troca para o canal `inteiro` (o `.1` da casa) e devolve (ok, fala parcial).
-
-    Dois caminhos:
-      1. `media_player.play_media` com `media_content_type: channel` (o documentado);
-      2. digitação por teclas + ENTER (`AURORA_TV_CANAL_MODO=digitos`, ou fallback).
-    """
-    remoto, player = entidades()
-    modo = _norm(os.getenv(CANAL_MODO_ENV) or "channel")
-    aviso = ""
-    if decimal not in (None, 1):
-        aviso = (
-            f" Só consegui mandar o {inteiro}: ponto não é tecla, então se a TV abrir no "
-            f"{inteiro}.1 eu não tenho como escolher o {inteiro}.{decimal}."
-        )
-
-    if modo != "digitos" and player:
-        ok, detalhe = chamar_servico_ha(
-            "media_player",
-            "play_media",
-            {
-                "entity_id": player,
-                "media_content_id": inteiro,
-                "media_content_type": "channel",
-            },
-        )
-        if ok:
-            return True, f"Canal {inteiro}.{decimal or 1} na TV.{aviso}"
-        logger.info("play_media de canal falhou (%s); tentando digitação.", detalhe)
-        aviso = " (o canal direto não foi aceito, digitei na TV)"
-
-    ok, detalhe = _digitacao_segura(remoto, str(inteiro))
-    if ok:
-        return True, f"Canal {inteiro}.{decimal or 1} na TV.{aviso}"
-    return False, detalhe or "não consegui trocar de canal"
-
-
-# ==========================================
-# COMANDOS
+# VOLUME
 # ==========================================
 
 def _volume_absoluto(player: Optional[str], nivel: int) -> Tuple[bool, str]:
@@ -318,7 +399,7 @@ def enviar_tecla(tecla: str) -> Tuple[bool, str]:
 
 
 def estado_tv() -> Dict[str, Any]:
-    """Volume, mudo e app ativo — usado pelas respostas de confirmação e pelo `/status`."""
+    """Volume, mudo e app ativo — usado pelas respostas e pelo `conferir_aparelhos`."""
     _, player = entidades()
     dados = read_entity_state(player) if player else None
     if not dados:
@@ -338,16 +419,29 @@ def estado_tv() -> Dict[str, Any]:
 # PARSER LOCAL (pt-BR falado)
 # ==========================================
 
-_RE_SOBE = re.compile(r"\b(aumenta|aumentar|sobe|subir|aumente|mais)\b", re.IGNORECASE)
-_RE_DESCE = re.compile(r"\b(abaixa|abaixar|baixa|baixar|diminui|diminuir|reduz|reduzir|menos)\b", re.IGNORECASE)
+_RE_SOBE = re.compile(
+    r"\b(aumenta|aumente|aumentar|sobe|suba|subir|mais|avanca|avance)\b", re.IGNORECASE
+)
+_RE_DESCE = re.compile(
+    r"\b(abaixa|abaixe|abaixar|baixa|baixe|baixar|desce|desca|descer|diminui|diminua|"
+    r"diminuir|reduz|reduza|reduzir|menos)\b",
+    re.IGNORECASE,
+)
 _RE_MUDO = re.compile(
     r"\b(mutar|muta|silencia|silenciar|tira\s+o\s+som|sem\s+som|mudo|desmuta|desmutar)\b",
     re.IGNORECASE,
 )
 _RE_VOLUME = re.compile(r"\b(volume|som)\b", re.IGNORECASE)
 _RE_CANAL = re.compile(r"\b(canal|canais)\b", re.IGNORECASE)
+_RE_SUBCANAL = re.compile(r"\b(subcanal|sub\s*canal)\b", re.IGNORECASE)
 _RE_PROXIMO_CANAL = re.compile(r"\b(canal\s+(proximo|seguinte|de\s+cima)|proximo\s+canal)\b", re.IGNORECASE)
 _RE_CANAL_ANTERIOR = re.compile(r"\b(canal\s+(anterior|de\s+baixo)|canal\s+pra\s+tras|volta\s+o\s+canal)\b", re.IGNORECASE)
+_RE_IMPERATIVO = re.compile(
+    r"\b(poe|poem|ponha|coloca|coloque|colocar|muda|mude|mudar|troca|troque|trocar|"
+    r"bota|bote|botar|liga|ligue|ligar|vai|va|ir|sintoniza|sintonize|sintonizar|"
+    r"deixa|deixe|abre|abra|passa|passe|quero\s+ver)\b",
+    re.IGNORECASE,
+)
 _RE_TECLA = re.compile(
     r"\b(aperta|aperte|clica|clicar|pressiona|apertar|manda|tecla|abre|abrir|vai|vá)\s+"
     r"(?:(?:o|a|no|na|pra|para)\s+)*"
@@ -371,13 +465,62 @@ def _pede_tv(texto: str) -> bool:
     normalizado = _norm(texto)
     if _RE_TV.search(normalizado):
         return True
-    # "canal" só existe na TV; navegação e midia também só fazem sentido nela.
+    # "canal" só existe na TV; navegação e mídia também só fazem sentido nela.
     return bool(
         _RE_CANAL.search(normalizado)
+        or _RE_SUBCANAL.search(normalizado)
         or _RE_PROXIMO_CANAL.search(normalizado)
         or _RE_CANAL_ANTERIOR.search(normalizado)
         or _RE_TECLA.search(normalizado)
     )
+
+
+def _numero_falado(texto: str) -> Optional[int]:
+    """Soma palavras-número: 'vinte e um' → 21, 'treze' → 13."""
+    total = 0
+    achou = False
+    for palavra in _norm(texto).split():
+        if palavra in ("e", "ponto"):
+            continue
+        valor = NUMEROS_FALADOS.get(palavra)
+        if valor is None:
+            continue
+        total += valor
+        achou = True
+    return total if achou else None
+
+
+def _canal_numerico(texto: str) -> Optional[Tuple[int, int]]:
+    """
+    '13', '13.1', '13,1' ou 'canal treze ponto um' → (13, 1). Sem número, `None`.
+    """
+    limpo = _norm(texto)
+
+    achado = re.search(r"\bcanal\s+(\d{1,3})(?:\s*(?:[.,]|ponto)\s*(\d{1,2}))?", limpo)
+    if achado is None:
+        achado = re.search(r"\b(\d{1,3})(?:\s*(?:[.,]|ponto)\s*(\d{1,2}))?\b", limpo)
+    if achado:
+        inteiro = int(achado.group(1))
+        decimal = achado.group(2)
+        return inteiro, int(decimal) if decimal else 1
+
+    # "canal treze", "canal treze ponto um"
+    falado = re.search(r"\bcanal\s+([a-z\s]+)$", limpo)
+    if falado:
+        partes = falado.group(1).split("ponto")
+        numero = _numero_falado(partes[0])
+        if numero is not None:
+            decimal = _numero_falado(partes[1]) if len(partes) > 1 else None
+            return numero, decimal or 1
+    return None
+
+
+def _canal_por_nome(texto: str) -> Optional[Dict[str, Any]]:
+    """Registro (`Record Rio` etc.) se a frase cita um canal conhecido com verbo de troca."""
+    normalizado = _norm(texto)
+    if not _RE_IMPERATIVO.search(normalizado) and not _RE_CANAL.search(normalizado):
+        return None
+    return tv_channels.resolver(normalizado)
 
 
 def parse_tv_local(mensagem: str):
@@ -391,16 +534,46 @@ def parse_tv_local(mensagem: str):
         return None
     normalizado = _norm(texto)
     if not _pede_tv(normalizado):
-        return None
+        # "põe na Record" não diz "TV", mas diz o nome de um canal: é da TV.
+        if not (_canal_por_nome(normalizado) or _RE_IMPERATIVO.search(normalizado) and _RE_CANAL.search(normalizado)):
+            return None
 
-    # 1) Canal por número — o caso mais específico, precisa vir primeiro ("muda o canal 13").
-    if _RE_CANAL.search(normalizado) and not (
-        _RE_PROXIMO_CANAL.search(normalizado) or _RE_CANAL_ANTERIOR.search(normalizado)
-    ):
-        canal = _inteiro_de_canal(normalizado)
-        if canal:
-            ok, fala = trocar_canal(*canal)
+    # 0) Correção fina do subcanal ("sobe o subcanal", "desce o subcanal").
+    if _RE_SUBCANAL.search(normalizado):
+        if _RE_SOBE.search(normalizado) or _RE_PROXIMO_CANAL.search(normalizado):
+            ok, fala = mover_subcanal(+1)
+            return fala if ok else SpokenError(f"Não consegui mudar o subcanal: {fala}.")
+        if _RE_DESCE.search(normalizado):
+            ok, fala = mover_subcanal(-1)
+            return fala if ok else SpokenError(f"Não consegui mudar o subcanal: {fala}.")
+
+    # 1) Canal por número — o mais específico ("muda o canal 13.2").
+    if _RE_CANAL.search(normalizado):
+        numerico = _canal_numerico(normalizado)
+        if numerico:
+            canal, sub = numerico
+            nome = (tv_channels.por_numero(canal, sub) or {}).get("nome")
+            ok, fala = sintonizar(canal, sub, nome)
             return fala if ok else SpokenError(f"Não consegui trocar de canal: {fala}.")
+
+    # 1b) Canal por nome ("põe na Record", "coloca na Rede Vida Educação").
+    entrada = _canal_por_nome(normalizado)
+    if entrada:
+        ok, fala = sintonizar(entrada["canal"], entrada["sub"], entrada["nome"])
+        return fala if ok else SpokenError(f"Não consegui trocar de canal: {fala}.")
+
+    # 1c) "muda pro canal do esporte": nome que o registro não conhece — melhor dizer
+    # que não sei do que trocar de canal em silêncio e deixar a pessoa no canal errado.
+    if _RE_CANAL.search(normalizado) and re.search(r"\bcanal\s+(?:d[oa]|de)\s+\w", normalizado):
+        return SpokenError(
+            "Não achei esse canal no registro. Fale o número (por exemplo, canal 13.1) ou "
+            "acrescente o apelido em config/tv_channels.json."
+        )
+
+    # 1d) "muda de canal" sem dizer qual é o próximo canal da lista.
+    if re.search(r"\b(muda|mude|troca|troque|passa|passe)\s+(?:de\s+|o\s+)?canal\b", normalizado):
+        ok, detalhe = enviar_tecla("CHANNEL_UP")
+        return "Próximo canal." if ok else SpokenError(f"Não consegui trocar de canal: {detalhe}.")
 
     if _RE_PROXIMO_CANAL.search(normalizado) or re.search(r"\bcanal\s+(acima|pra\s+cima|mais)\b", normalizado):
         ok, detalhe = enviar_tecla("CHANNEL_UP")
@@ -505,12 +678,7 @@ def _confirmacao_tecla(nome: str) -> str:
     return frases.get(nome, "Pronto.")
 
 
-def canal_falado(inteiro: int, decimal: Optional[int] = None) -> str:
-    """'13.1' — só para reuso em mensagens e testes."""
-    return f"{inteiro}.{decimal or 1}"
-
-
 def _para_log_tv() -> str:
-    """Linha curta de diagnóstico (usada por `verificar_tls_ha` e pelo `/status`)."""
+    """Linha curta de diagnóstico (usada por `conferir_aparelhos`)."""
     remoto, player = entidades()
     return f"remote={remoto or '?'} media_player={player or '?'}"

@@ -45,11 +45,13 @@ sintonia é determinística (número fixo de setas, configurável) e existe o co
 correção "sobe/desce o subcanal", para o ajuste fino ficar a uma frase de distância.
 """
 
+import json
 import logging
 import os
 import re
 import time
 import unicodedata
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from refatored import tv_channels
@@ -67,8 +69,12 @@ logger = logging.getLogger(__name__)
 REMOTE_ENV = "AURORA_TV_REMOTE"
 MEDIA_PLAYER_ENV = "AURORA_TV_MEDIA_PLAYER"
 MODO_ENV = "AURORA_TV_CANAL_MODO"
-SETA_ENV = "AURORA_TV_SETA_SUBCANAL"
+CONFIRMAR_ENV = "AURORA_TV_TECLA_CONFIRMAR"
+TECLA_SUBCANAL_ENV = "AURORA_TV_TECLA_SUBCANAL"
+SETA_ENV = "AURORA_TV_SETA_SUBCANAL"  # nome antigo, ainda aceito
 PASSOS_ENV = "AURORA_TV_PASSOS_SUBCANAL"
+RECEITA_ENV = "AURORA_TV_SINTONIA"  # arquivo com a receita calibrada
+RECEITA_PADRAO = "config/tv_sintonia.json"
 LIVE_ENV = "AURORA_TV_LIVE_APP"
 AVISO_APP_ENV = "AURORA_TV_AVISAR_APP"
 
@@ -102,11 +108,6 @@ TECLAS_NAVEGACAO = {
     "guia": "GUIDE",
     "info": "INFO",
     "sair": "EXPLORER",
-    "canal+": "CHANNEL_UP",
-    "proximo": "CHANNEL_UP",
-    "canal-": "CHANNEL_DOWN",
-    "anterior": "CHANNEL_DOWN",
-    
 }
 TECLAS_MIDIA = {
     "play": "MEDIA_PLAY",
@@ -206,24 +207,122 @@ def _enviar_teclas(remoto: Optional[str], teclas: List[str], pausa: float = PAUS
 # SINTONIA DE CANAL
 # ==========================================
 
-def _seta_do_subcanal() -> str:
-    """Seta que anda para o próximo subcanal (`DPAD_UP`; `DPAD_DOWN` se a lista for invertida)."""
-    escolhida = (os.getenv(SETA_ENV) or "DPAD_UP").strip().upper()
-    return escolhida if escolhida in ("DPAD_UP", "DPAD_DOWN") else "DPAD_UP"
+# Teclas que fazem sentido como "próximo/anterior canal" — a lista branca é explícita
+# porque valor errado aqui já causou um mistério de uma tarde inteira: `CHANNEL_UP` era
+# trocado por `DPAD_UP` em silêncio e o teste do usuário não testava o que ele pediu.
+TECLAS_SUBCANAL_VALIDAS = (
+    "CHANNEL_UP",
+    "CHANNEL_DOWN",
+    "DPAD_UP",
+    "DPAD_DOWN",
+    "MEDIA_NEXT",
+    "MEDIA_PREVIOUS",
+)
+CONFIRMAR_VALIDAS = ("DPAD_CENTER", "ENTER", "NONE")
+
+_avisos_receita: set = set()
 
 
-def passos_subcanal(sub: int) -> int:
+def _arquivo_receita() -> Path:
+    """Arquivo da receita calibrada (`AURORA_TV_SINTONIA` ou `config/tv_sintonia.json`)."""
+    bruto = (os.getenv(RECEITA_ENV) or "").strip()
+    if bruto:
+        return Path(bruto).expanduser()
+    return Path(__file__).resolve().parent.parent / RECEITA_PADRAO
+
+
+def _ler_receita() -> Dict[str, Any]:
+    """Receita salva pela calibração (JSON). Ausente ou ilegível = receita vazia."""
+    arquivo = _arquivo_receita()
+    if not arquivo.exists():
+        return {}
+    try:
+        dados = json.loads(arquivo.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logger.warning("Receita de sintonia ilegível (%s): %s", arquivo, exc)
+        return {}
+    return dados if isinstance(dados, dict) else {}
+
+
+def receita() -> Dict[str, Any]:
     """
-    Quantas setas até o subcanal pedido.
+    Receita em uso, na ordem: `.env` → arquivo calibrado → padrão.
 
-    Padrão empírico desta TV: digitar `13` deixa no canal virtual e cada `DPAD_UP` entra
-    um subcanal — logo `.1` = 1 seta, `.2` = 2, `.3` = 3, `.4` = 4. Quem tiver um
-    firmware diferente fixa o número em `AURORA_TV_PASSOS_SUBCANAL`.
+    Cada TV precisa de uma combinação diferente de "confirmar o número digitado" e
+    "andar um subcanal". Como o `androidtv_remote` não informa em que canal a TV está
+    (`assumed_state`), essa receita é o que substitui a leitura de estado.
     """
-    bruto = (os.getenv(PASSOS_ENV) or "").strip()
-    if bruto.isdigit():
-        return max(0, min(9, int(bruto)))
-    return max(1, min(9, int(sub)))
+    salva = _ler_receita()
+
+    confirmar = (
+        os.getenv(CONFIRMAR_ENV)
+        or salva.get("tecla_confirmar")
+        or "DPAD_CENTER"
+    )
+    confirmar = str(confirmar).strip().upper()
+    if confirmar not in CONFIRMAR_VALIDAS:
+        if "confirmar" not in _avisos_receita:
+            _avisos_receita.add("confirmar")
+            logger.warning(
+                "AURORA_TV_TECLA_CONFIRMAR='%s' não existe; use %s. Continuo com DPAD_CENTER.",
+                confirmar,
+                " ou ".join(CONFIRMAR_VALIDAS),
+            )
+        confirmar = "DPAD_CENTER"
+
+    # `AURORA_TV_TECLA_SUBCANAL` é o nome novo; o antigo `AURORA_TV_SETA_SUBCANAL` segue
+    # valendo para não quebrar `.env` já escrito.
+    subcanal = (
+        os.getenv(TECLA_SUBCANAL_ENV)
+        or os.getenv(SETA_ENV)
+        or salva.get("tecla_subcanal")
+        or "CHANNEL_UP"
+    )
+    subcanal = str(subcanal).strip().upper()
+    if subcanal not in TECLAS_SUBCANAL_VALIDAS:
+        if "subcanal" not in _avisos_receita:
+            _avisos_receita.add("subcanal")
+            logger.warning(
+                "Tecla de subcanal '%s' não existe; use uma de %s. Continuo com CHANNEL_UP.",
+                subcanal,
+                ", ".join(TECLAS_SUBCANAL_VALIDAS),
+            )
+        subcanal = "CHANNEL_UP"
+
+    # Padrão `sub`: confirmar o número deixa a TV no canal virtual e **cada** toque entra
+    # um subcanal — então `13.1` precisa de um toque. Foi o comportamento medido na TV da
+    # casa: "13 e depois DPAD_UP" mostra 13.1. Se a sua TV já cair no .1 ao confirmar,
+    # `AURORA_TV_PASSOS_SUBCANAL=auto` (ou a calibração) resolve.
+    passos = os.getenv(PASSOS_ENV) or salva.get("passos") or "sub"
+    passos = str(passos).strip().lower()
+
+    return {
+        "confirmar": confirmar,
+        "subcanal": subcanal,
+        "passos": passos,
+        "pausa_digitos": PAUSA_ENTRE_TECLAS,
+        "pausa_teclas": PAUSA_ENTRE_SETAS,
+        "arquivo": str(_arquivo_receita()),
+        "calibrada": bool(salva),
+    }
+
+
+def passos_subcanal(sub: int, configuracao: Optional[str] = None) -> int:
+    """
+    Quantas teclas de subcanal enviar depois de confirmar o número.
+
+    - `sub` (**padrão**): confirmar o número para no canal virtual, então cada subcanal
+      custa um toque — `.1` = 1 tecla, `.2` = 2, `.3` = 3, `.4` = 4;
+    - `auto`: para TV em que confirmar já entra no `.1` — `.1` = 0 teclas, `.2` = 1...
+    - um número: fixo.
+    """
+    regra = (configuracao if configuracao is not None else receita()["passos"]).strip().lower()
+    if regra in ("auto", "subcanal1"):
+        return max(0, min(9, int(sub) - 1))
+    if regra.isdigit():
+        return max(0, min(9, int(regra)))
+    # "sub" e qualquer valor desconhecido caem na regra padrão (um toque por subcanal).
+    return max(0, min(9, int(sub)))
 
 
 def _app_atual() -> str:
@@ -256,57 +355,71 @@ def sintonizar(canal: int, sub: int = 1, nome: Optional[str] = None) -> Tuple[bo
     """
     Sintoniza `canal.sub` e devolve `(ok, fala)`.
 
-    Sequência padrão (`AURORA_TV_CANAL_MODO=sintonizar`): dígitos + N × seta, tudo pelo
-    `remote.send_command`. Alternativas:
-      - `channel`: `media_player.play_media` com o inteiro (o caminho documentado, que
-        digita os dígitos) e depois as setas — o "comando duplo" original;
-      - `digitos`: dígitos + ENTER, sem setas (para TV em que ENTER confirma o canal).
+    Sequência (`AURORA_TV_CANAL_MODO=sintonizar`, o padrão):
+
+        dígitos do canal  +  tecla de confirmar  +  N teclas de subcanal
+
+    A **confirmação é obrigatória**: digitar `13` no TV Live só mostra o número numa
+    faixa na tela; sem confirmar, a próxima tecla descarta o número e o controle passa a
+    andar a partir do canal que já estava sintonizado. Era exatamente esse o sintoma de
+    "apareceu 13 e depois 34.1 / 4 e depois 34.2 / 11 e depois 34.3": o número nunca
+    entrava e cada seta só avançava um canal na lista, sempre a partir do 34.
+
+    Modos: `channel` faz o caminho documentado (`play_media` com o inteiro, que digita
+    **sem** confirmar) e depois as teclas de subcanal — se o HA recusar, cai para a
+    digitação com confirmação; `digitos` digita, confirma e não mexe no subcanal.
     """
     canal = int(canal)
     sub = max(1, int(sub or 1))
     remoto, player = entidades()
     modo = _norm(os.getenv(MODO_ENV) or "sintonizar")
+    cfg = receita()
+    passos = passos_subcanal(sub, cfg["passos"])
+
+    # Dígitos + confirmação: sempre juntos. Separá-los é o bug que gerou o 34.1/34.2/34.3.
+    teclas_digitacao = list(str(canal))
+    if cfg["confirmar"] != "NONE":
+        teclas_digitacao.append(cfg["confirmar"])
 
     abriu, detalhe_live = _abrir_live()
     if not abriu:
         logger.info("Não abri o app de TV ao vivo (%s); sigo com a sintonia.", detalhe_live)
 
-    seta = _seta_do_subcanal()
-    passos = passos_subcanal(sub)
-    digitos = list(str(canal))
-
-    if modo == "digitos":
-        alvo = digitos + ["ENTER"]
-        ok, detalhe = _enviar_teclas(remoto, alvo)
+    if modo == "channel" and player:
+        ok, detalhe = chamar_servico_ha(
+            "media_player",
+            "play_media",
+            {
+                "entity_id": player,
+                "media_content_id": canal,
+                "media_content_type": "channel",
+            },
+        )
+        if not ok:
+            logger.info("play_media de canal falhou (%s); digitando pelo controle.", detalhe)
+            ok, detalhe = _enviar_teclas(remoto, teclas_digitacao)
+            if not ok:
+                return False, detalhe
+    else:
+        ok, detalhe = _enviar_teclas(remoto, teclas_digitacao)
         if not ok:
             return False, detalhe
-    else:
-        if modo == "channel" and player:
-            ok, detalhe = chamar_servico_ha(
-                "media_player",
-                "play_media",
-                {
-                    "entity_id": player,
-                    "media_content_id": canal,
-                    "media_content_type": "channel",
-                },
-            )
-            if not ok:
-                logger.info("play_media de canal falhou (%s); digitando pelo controle.", detalhe)
-                ok, detalhe = _enviar_teclas(remoto, digitos)
-                if not ok:
-                    return False, detalhe
-        else:
-            ok, detalhe = _enviar_teclas(remoto, digitos)
-            if not ok:
-                return False, detalhe
 
-        # O coração do ajuste: cada seta entra um subcanal do DTV brasileiro.
-        if passos:
-            time.sleep(PAUSA_ENTRE_TECLAS)
-            ok, detalhe = _enviar_teclas(remoto, [seta] * passos, pausa=PAUSA_ENTRE_SETAS)
-            if not ok:
-                return False, detalhe
+    logger.info(
+        "Sintonizando %d.%d (%s) em %d passo(s): %s",
+        canal,
+        sub,
+        modo,
+        passos,
+        " ".join(teclas_digitacao + [cfg["subcanal"]] * passos) if modo != "digitos" else " ".join(teclas_digitacao),
+    )
+    if modo != "digitos" and passos:
+        # Respiro depois da confirmação: a TV precisa sintonizar antes de aceitar a tecla
+        # que entra no subcanal.
+        time.sleep(cfg["pausa_digitos"])
+        ok, detalhe = _enviar_teclas(remoto, [cfg["subcanal"]] * passos, pausa=cfg["pausa_teclas"])
+        if not ok:
+            return False, detalhe
 
     fala = f"Coloquei no canal {canal}.{sub}"
     fala += f", {nome}." if nome else "."
@@ -333,14 +446,22 @@ def _aviso_app() -> str:
 
 
 def mover_subcanal(direcao: int) -> Tuple[bool, str]:
-    """Uma seta para o lado pedido — correção fina quando a sintonia cai no vizinho."""
+    """Uma tecla para o lado pedido — correção fina quando a sintonia cai no vizinho."""
     remoto, _ = entidades()
-    base = _seta_do_subcanal()
-    normal = base if direcao >= 0 else ("DPAD_DOWN" if base == "DPAD_UP" else "DPAD_UP")
-    ok, detalhe = _enviar_teclas(remoto, [normal])
+    base = receita()["subcanal"]
+    if direcao < 0:
+        base = {
+            "CHANNEL_UP": "CHANNEL_DOWN",
+            "CHANNEL_DOWN": "CHANNEL_UP",
+            "DPAD_UP": "DPAD_DOWN",
+            "DPAD_DOWN": "DPAD_UP",
+            "MEDIA_NEXT": "MEDIA_PREVIOUS",
+            "MEDIA_PREVIOUS": "MEDIA_NEXT",
+        }.get(base, base)
+    ok, detalhe = _enviar_teclas(remoto, [base])
     if not ok:
         return False, detalhe
-    lado = "próximo" if normal == "DPAD_UP" else "anterior"
+    lado = "próximo" if base in ("CHANNEL_UP", "DPAD_UP", "MEDIA_NEXT") else "anterior"
     return True, f"Fui para o subcanal {lado}."
 
 

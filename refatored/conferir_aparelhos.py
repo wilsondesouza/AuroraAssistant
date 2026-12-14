@@ -56,9 +56,18 @@ def conferir_tv() -> bool:
     arquivo = tv_channels.caminho()
     print(f"registro de canais: {len(registro)} canais "
           f"({'arquivo ' + str(arquivo) if arquivo.exists() else 'padrão do Rio'})")
-    print(f"modo de canal: {os.getenv(tv_control.MODO_ENV) or 'sintonizar'}"
-          f"  ·  seta: {os.getenv(tv_control.SETA_ENV) or 'DPAD_UP'}"
-          f"  ·  app Live: {os.getenv(tv_control.LIVE_ENV) or '(não configurado)'}")
+    cfg = tv_control.receita()
+    print(f"modo: {os.getenv(tv_control.MODO_ENV) or 'sintonizar'}"
+          f"  ·  confirmar: {cfg['confirmar']}"
+          f"  ·  subcanal: {cfg['subcanal']}"
+          f"  ·  passos: {cfg['passos']}")
+    print(f"receita: {cfg['arquivo']} {'(calibrada)' if cfg['calibrada'] else '(padrão, não calibrada)'}")
+    print(f"app Live: {os.getenv(tv_control.LIVE_ENV) or '(não configurado)'}")
+    print("sequência para 'canal 13.1': "
+          f"{' '.join(list('13') + ([] if cfg['confirmar'] == 'NONE' else [cfg['confirmar']]))}")
+    print("sequência para 'canal 13.2': "
+          f"{' '.join(list('13') + ([] if cfg['confirmar'] == 'NONE' else [cfg['confirmar']])
+                      + [cfg['subcanal']] * tv_control.passos_subcanal(2, cfg['passos']))}")
     for apelido in ("record", "globo", "rbi 2"):
         entrada = tv_channels.resolver(apelido)
         if entrada:

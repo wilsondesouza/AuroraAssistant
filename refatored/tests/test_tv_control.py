@@ -7,6 +7,7 @@ TV brasileira tem canal 13.1, 13.2, 13.3 e nenhuma tecla de ponto.
 
 import os
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from refatored import tv_channels, tv_control
@@ -17,7 +18,10 @@ PLAYER = "media_player.tv_sala"
 
 AMBIENTE_LIMPO = {
     tv_control.SETA_ENV: "",
+    tv_control.TECLA_SUBCANAL_ENV: "",
+    tv_control.CONFIRMAR_ENV: "",
     tv_control.PASSOS_ENV: "",
+    tv_control.RECEITA_ENV: "",
     tv_control.LIVE_ENV: "",
     tv_control.AVISO_APP_ENV: "0",
     tv_channels.CHANNELS_ENV: "",
@@ -73,98 +77,188 @@ class TVTestCase(unittest.TestCase):
 
 # ============================================================ SINTONIA
 class SintoniaTests(TVTestCase):
-    """Dígitos + N setas: a solução do ".1" validada no uso real."""
+    """
+    Dígitos + confirmação + teclas de subcanal.
 
-    def test_canal_inteiro_vira_digitos_mais_uma_seta(self):
+    Dois fatos medidos na TV da casa, nesta ordem:
+      1. sem confirmação o número é descartado e a tecla age no canal que estava no ar
+         (sintoma: "13 e depois 34.1", "4 e depois 34.2", "11 e depois 34.3");
+      2. confirmar para no canal **virtual**, então o `.1` também precisa de um toque —
+         `13.1` = `1`, `3`, `DPAD_CENTER`, `CHANNEL_UP`.
+    """
+
+    def test_canal_1_precisa_de_um_toque_no_subcanal(self):
         fala = tv_control.parse_tv_local("muda pro canal 13")
-        self.assertEqual(self.teclas(), ["1", "3", "DPAD_UP"])
+        self.assertEqual(self.teclas(), ["1", "3", "DPAD_CENTER", "CHANNEL_UP"])
         self.assertIn("13.1", fala)
 
     def test_canal_com_ponto_nao_manda_ponto(self):
         tv_control.parse_tv_local("canal 13.1")
-        self.assertEqual(self.teclas(), ["1", "3", "DPAD_UP"])
+        self.assertEqual(self.teclas(), ["1", "3", "DPAD_CENTER", "CHANNEL_UP"])
 
-    def test_subcanal_dois_usa_duas_setas(self):
+    def test_subcanal_dois_anda_duas_teclas(self):
         fala = tv_control.parse_tv_local("muda pro canal 8.2")
-        self.assertEqual(self.teclas(), ["8", "DPAD_UP", "DPAD_UP"])
+        self.assertEqual(self.teclas(), ["8", "DPAD_CENTER", "CHANNEL_UP", "CHANNEL_UP"])
         self.assertIn("8.2", fala)
 
-    def test_subcanal_quatro_usa_quatro_setas(self):
+    def test_subcanal_quatro_anda_quatro_teclas(self):
         tv_control.parse_tv_local("canal 2.4")
-        self.assertEqual(self.teclas(), ["2", "DPAD_UP", "DPAD_UP", "DPAD_UP", "DPAD_UP"])
+        self.assertEqual(self.teclas(), ["2", "DPAD_CENTER"] + ["CHANNEL_UP"] * 4)
 
     def test_canal_com_dois_digitos_digita_os_dois(self):
         tv_control.parse_tv_local("canal 32")
-        self.assertEqual(self.teclas(), ["3", "2", "DPAD_UP"])
+        self.assertEqual(self.teclas(), ["3", "2", "DPAD_CENTER", "CHANNEL_UP"])
 
     def test_canal_falado_por_extenso(self):
         tv_control.parse_tv_local("põe no canal treze ponto um")
-        self.assertEqual(self.teclas(), ["1", "3", "DPAD_UP"])
+        self.assertEqual(self.teclas(), ["1", "3", "DPAD_CENTER", "CHANNEL_UP"])
 
     def test_fala_traz_o_nome_do_registro(self):
-        fala = tv_control.parse_tv_local("canal 13")
-        self.assertIn("Record Rio", fala)
+        self.assertIn("Record Rio", tv_control.parse_tv_local("canal 13"))
 
-    def test_seta_para_baixo_quando_a_lista_e_invertida(self):
-        with patch.dict(os.environ, {tv_control.SETA_ENV: "DPAD_DOWN"}):
+    def test_regra_auto_nao_manda_toque_no_1(self):
+        # Para TV em que confirmar já entra no .1 (o `auto` da calibração).
+        with patch.dict(os.environ, {tv_control.PASSOS_ENV: "auto"}):
+            tv_control.parse_tv_local("canal 13.1")
+        self.assertEqual(self.teclas(), ["1", "3", "DPAD_CENTER"])
+
+    def test_tecla_de_subcanal_configurada_no_env(self):
+        with patch.dict(os.environ, {tv_control.SETA_ENV: "DPAD_UP"}):
             tv_control.parse_tv_local("canal 13.2")
-        self.assertEqual(self.teclas(), ["1", "3", "DPAD_DOWN", "DPAD_DOWN"])
+        self.assertEqual(self.teclas(), ["1", "3", "DPAD_CENTER", "DPAD_UP", "DPAD_UP"])
+
+    def test_tecla_de_subcanal_aceita_channel_up(self):
+        # Regressão do mistério: CHANNEL_UP era trocado por DPAD_UP em silêncio.
+        with patch.dict(os.environ, {tv_control.SETA_ENV: "CHANNEL_DOWN"}):
+            tv_control.parse_tv_local("canal 13.2")
+        self.assertEqual(self.teclas(), ["1", "3", "DPAD_CENTER", "CHANNEL_DOWN", "CHANNEL_DOWN"])
 
     def test_passos_fixos_por_configuracao(self):
         with patch.dict(os.environ, {tv_control.PASSOS_ENV: "1"}):
             tv_control.parse_tv_local("canal 8.2")
-        self.assertEqual(self.teclas(), ["8", "DPAD_UP"])
+        self.assertEqual(self.teclas(), ["8", "DPAD_CENTER", "CHANNEL_UP"])
 
-    def test_pausa_entre_digito_e_seta(self):
-        tv_control.parse_tv_local("canal 13")
-        # uma pausa entre 1 e 3, outra antes da seta
-        self.assertGreaterEqual(tv_control.time.sleep.call_count, 2)
+    def test_confirmar_pode_ser_enter(self):
+        with patch.dict(os.environ, {tv_control.CONFIRMAR_ENV: "ENTER", tv_control.PASSOS_ENV: "1"}):
+            tv_control.parse_tv_local("canal 13")
+        self.assertEqual(self.teclas(), ["1", "3", "ENTER", "CHANNEL_UP"])
+
+    def test_confirmar_pode_ser_desligado(self):
+        with patch.dict(os.environ, {tv_control.CONFIRMAR_ENV: "NONE", tv_control.PASSOS_ENV: "1"}):
+            tv_control.parse_tv_local("canal 13")
+        self.assertEqual(self.teclas(), ["1", "3", "CHANNEL_UP"])
+
+    def test_pausa_entre_as_teclas(self):
+        tv_control.parse_tv_local("canal 13.2")
+        # 1→3, 3→confirmar, confirmar→subcanal e subcanal→subcanal
+        self.assertGreaterEqual(tv_control.time.sleep.call_count, 4)
 
     def test_falha_no_meio_vira_erro_falado(self):
         self.falhar_em = ("remote", "send_command")
-        resposta = tv_control.parse_tv_local("canal 13")
-        self.assertIsInstance(resposta, SpokenError)
+        self.assertIsInstance(tv_control.parse_tv_local("canal 13"), SpokenError)
 
     def test_sobe_e_desce_o_subcanal(self):
         self.chamadas.clear()
         tv_control.parse_tv_local("sobe o subcanal")
-        self.assertEqual(self.teclas(), ["DPAD_UP"])
+        self.assertEqual(self.teclas(), ["CHANNEL_UP"])
         self.chamadas.clear()
         tv_control.parse_tv_local("desce o subcanal")
-        self.assertEqual(self.teclas(), ["DPAD_DOWN"])
+        self.assertEqual(self.teclas(), ["CHANNEL_DOWN"])
 
-    def test_subcanal_respeita_seta_configurada(self):
-        with patch.dict(os.environ, {tv_control.SETA_ENV: "DPAD_DOWN"}):
+    def test_subcanal_respeita_tecla_configurada(self):
+        with patch.dict(os.environ, {tv_control.SETA_ENV: "DPAD_UP"}):
             tv_control.parse_tv_local("sobe o subcanal")
-            self.assertEqual(self.teclas(), ["DPAD_DOWN"])
+            self.assertEqual(self.teclas(), ["DPAD_UP"])
             self.chamadas.clear()
             tv_control.parse_tv_local("desce o subcanal")
-            self.assertEqual(self.teclas(), ["DPAD_UP"])
+            self.assertEqual(self.teclas(), ["DPAD_DOWN"])
+
+
+# ============================================================ RECEITA CALIBRADA
+class ReceitaTests(TVTestCase):
+    def _receita_json(self, dados):
+        import json
+        from tempfile import TemporaryDirectory
+
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        arquivo = Path(tmp.name) / "tv_sintonia.json"
+        arquivo.write_text(json.dumps(dados), encoding="utf-8")
+        return arquivo
+
+    def test_arquivo_calibrado_muda_a_sequencia(self):
+        arquivo = self._receita_json({"tecla_confirmar": "ENTER", "tecla_subcanal": "MEDIA_NEXT"})
+        with patch.dict(os.environ, {tv_control.RECEITA_ENV: str(arquivo)}):
+            tv_control.parse_tv_local("canal 13.2")
+        self.assertEqual(self.teclas(), ["1", "3", "ENTER", "MEDIA_NEXT", "MEDIA_NEXT"])
+
+    def test_env_tem_prioridade_sobre_o_arquivo(self):
+        arquivo = self._receita_json({"tecla_confirmar": "ENTER"})
+        with patch.dict(
+            os.environ, {tv_control.RECEITA_ENV: str(arquivo), tv_control.CONFIRMAR_ENV: "DPAD_CENTER"}
+        ):
+            tv_control.parse_tv_local("canal 13")
+        self.assertEqual(self.teclas(), ["1", "3", "DPAD_CENTER", "CHANNEL_UP"])
+
+    def test_arquivo_ilegivel_nao_derruba_a_tv(self):
+        from tempfile import TemporaryDirectory
+
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        arquivo = Path(tmp.name) / "quebrado.json"
+        arquivo.write_text("{não é json", encoding="utf-8")
+        with patch.dict(os.environ, {tv_control.RECEITA_ENV: str(arquivo)}):
+            tv_control.parse_tv_local("canal 13")
+        self.assertEqual(self.teclas(), ["1", "3", "DPAD_CENTER", "CHANNEL_UP"])
+
+    def test_valor_invalido_volta_ao_padrao(self):
+        with patch.dict(os.environ, {tv_control.CONFIRMAR_ENV: "QUALQUERCOISA"}):
+            self.assertEqual(tv_control.receita()["confirmar"], "DPAD_CENTER")
+        with patch.dict(os.environ, {tv_control.TECLA_SUBCANAL_ENV: "FOO"}):
+            self.assertEqual(tv_control.receita()["subcanal"], "CHANNEL_UP")
+
+    def test_receita_mostra_de_onde_vem(self):
+        with patch.dict(os.environ, {tv_control.RECEITA_ENV: ""}):
+            cfg = tv_control.receita()
+        self.assertFalse(cfg["calibrada"])
+        self.assertTrue(cfg["arquivo"].endswith("tv_sintonia.json"))
+
+    def test_passos_auto_sub_e_numero(self):
+        self.assertEqual(tv_control.passos_subcanal(1, "sub"), 1)
+        self.assertEqual(tv_control.passos_subcanal(3, "sub"), 3)
+        self.assertEqual(tv_control.passos_subcanal(1, "auto"), 0)
+        self.assertEqual(tv_control.passos_subcanal(3, "auto"), 2)
+        self.assertEqual(tv_control.passos_subcanal(4, "2"), 2)
+        self.assertEqual(tv_control.passos_subcanal(4, "lixo"), 4)  # lixo = padrão `sub`
+
+    def test_padrao_sem_configuracao_e_sub(self):
+        with patch.dict(os.environ, {tv_control.RECEITA_ENV: ""}):
+            self.assertEqual(tv_control.receita()["passos"], "sub")
 
 
 # ============================================================ APELIDOS
 class ApelidosTests(TVTestCase):
     def test_record_por_nome(self):
         fala = tv_control.parse_tv_local("Aurora, coloque na Record na TV sala")
-        self.assertEqual(self.teclas(), ["1", "3", "DPAD_UP"])
+        self.assertEqual(self.teclas(), ["1", "3", "DPAD_CENTER", "CHANNEL_UP"])
         self.assertIn("Record", fala)
 
     def test_globo_e_4_1(self):
         tv_control.parse_tv_local("põe na Globo")
-        self.assertEqual(self.teclas(), ["4", "DPAD_UP"])
+        self.assertEqual(self.teclas(), ["4", "DPAD_CENTER", "CHANNEL_UP"])
 
     def test_subcanal_por_nome(self):
         fala = tv_control.parse_tv_local("coloca na Rede Vida Educação")
-        self.assertEqual(self.teclas(), ["3", "4", "DPAD_UP", "DPAD_UP", "DPAD_UP"])
+        self.assertEqual(self.teclas(), ["3", "4", "DPAD_CENTER"] + ["CHANNEL_UP"] * 3)
         self.assertIn("34.3", fala)
 
     def test_apelido_mais_longo_ganha(self):
         tv_control.parse_tv_local("quero ver record news")
-        self.assertEqual(self.teclas(), ["5", "2", "DPAD_UP"])
+        self.assertEqual(self.teclas(), ["5", "2", "DPAD_CENTER", "CHANNEL_UP"])
 
     def test_nome_de_canal_sem_a_palavra_tv(self):
         tv_control.parse_tv_local("muda pra Band")
-        self.assertEqual(self.teclas(), ["7", "DPAD_UP"])
+        self.assertEqual(self.teclas(), ["7", "DPAD_CENTER", "CHANNEL_UP"])
 
     def test_sem_verbo_de_troca_nao_e_comando(self):
         # "a Record passou a novela" é conversa, não sintonia.
@@ -183,34 +277,41 @@ class ApelidosTests(TVTestCase):
 
 # ============================================================ MODOS
 class ModosTests(TVTestCase):
-    def test_modo_canal_usa_o_media_player_e_depois_a_seta(self):
+    def test_modo_canal_usa_o_media_player_e_depois_o_subcanal(self):
         with patch.dict(os.environ, {tv_control.MODO_ENV: "channel"}):
-            tv_control.parse_tv_local("canal 13.1")
-        self.assertEqual(self.servicos(), [("media_player", "play_media"), ("remote", "send_command")])
-        play = [d for _, s, d in self.chamadas if s == "play_media"][0]
+            fala = tv_control.parse_tv_local("canal 13.2")
+        self.assertEqual(self.servicos()[0], ("media_player", "play_media"))
+        play = [d for _, s_, d in self.chamadas if s_ == "play_media"][0]
         self.assertEqual(play["media_content_id"], 13)
         self.assertIsInstance(play["media_content_id"], int)
         self.assertEqual(play["media_content_type"], "channel")
-        self.assertEqual(self.teclas(), ["DPAD_UP"])
+        self.assertEqual(self.teclas(), ["CHANNEL_UP", "CHANNEL_UP"])
+        self.assertIn("13.2", fala)
+
+    def test_modo_canal_no_1_ainda_anda_um_toque(self):
+        with patch.dict(os.environ, {tv_control.MODO_ENV: "channel"}):
+            tv_control.parse_tv_local("canal 13.1")
+        self.assertEqual(self.servicos(), [("media_player", "play_media"), ("remote", "send_command")])
+        self.assertEqual(self.teclas(), ["CHANNEL_UP"])
 
     def test_modo_canal_cai_para_digitacao_se_o_play_media_falhar(self):
         with patch.dict(os.environ, {tv_control.MODO_ENV: "channel"}):
             self.falhar_em = ("media_player", "play_media")
             fala = tv_control.parse_tv_local("canal 13.1")
-        self.assertEqual(self.teclas(), ["1", "3", "DPAD_UP"])
+        self.assertEqual(self.teclas(), ["1", "3", "DPAD_CENTER", "CHANNEL_UP"])
         self.assertIn("13.1", fala)
 
-    def test_modo_digitos_usa_enter_e_nao_seta(self):
+    def test_modo_digitos_confirma_e_nao_anda_subcanal(self):
         with patch.dict(os.environ, {tv_control.MODO_ENV: "digitos"}):
-            tv_control.parse_tv_local("canal 13.1")
-        self.assertEqual(self.teclas(), ["1", "3", "ENTER"])
+            tv_control.parse_tv_local("canal 13.2")
+        self.assertEqual(self.teclas(), ["1", "3", "DPAD_CENTER"])
 
     def test_abre_o_app_de_tv_ao_vivo_quando_configurado(self):
         with patch.dict(os.environ, {tv_control.LIVE_ENV: "com.example.livetv"}):
             tv_control.parse_tv_local("canal 13")
         self.assertEqual(self.servicos()[0], ("media_player", "play_media"))
         self.assertEqual(self.chamadas[0][2]["media_content_type"], "app")
-        self.assertEqual(self.teclas(), ["1", "3", "DPAD_UP"])
+        self.assertEqual(self.teclas(), ["1", "3", "DPAD_CENTER", "CHANNEL_UP"])
 
 
 # ============================================================ AVISO DE APP
